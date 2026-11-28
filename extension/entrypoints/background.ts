@@ -496,7 +496,10 @@ async function resolveTarget(
   }
   const pageMethods = ['task_begin', 'new_tab', 'close_tab', 'activate_tab', 'navigate', 'click', 'click_at',
     'press_key', 'run_script', 'scroll', 'set_value', 'check', 'select_option', 'clear', 'get_value',
-    'upload_file', 'scrape', 'get_page_content', 'get_page_markdown', 'get_a11y_tree', 'screenshot'];
+    'upload_file', 'scrape', 'get_page_content', 'get_page_markdown', 'get_a11y_tree', 'screenshot',
+    // net_monitor 与页面方法一样落在本 client 的默认窗口：与配方的 new_tab 同窗口，
+    // 任务窗口作用域保持一致（空窗口集会触发 server 的 scope mismatch 拒绝）。
+    'net_monitor'];
   if (!pageMethods.includes(method)) throw new Error(`unknown method: ${method}`);
   // Target discovery must stay read-only. Ask the server to schedule default
   // window creation under its global limit, then resolve again.
@@ -615,6 +618,8 @@ async function execute(
       return pressKey(params, clientId);
     case 'run_script':
       return runScript(params, clientId);
+    case 'net_monitor':
+      return netMonitor(params, clientId);
     case 'click_at':
     case 'scroll':
     case 'set_value':
@@ -880,6 +885,133 @@ async function runScript(params: Record<string, unknown>, clientId = ''): Promis
     }
     throw err;
   }
+}
+
+/** net_monitor 采集端（ISOLATED 世界）：向 MAIN world 的 hook 发 postMessage
+ *  查询并等待回包；hook 不存在（页面早于注册加载）时返回 hook:false。 */
+function netCollectOp(filter: {
+  since: number;
+  urlRegex: string;
+}): Promise<{
+  hook: boolean;
+  seq: number;
+  entries: unknown[];
+}> {
+  return new Promise((resolve) => {
+    const queryId = `q${Date.now()}${Math.random().toString(36).slice(2, 8)}`;
+    const timeout = setTimeout(() => {
+      window.removeEventListener('message', onMsg);
+      resolve({ hook: false, seq: 0, entries: [] });
+    }, 3000);
+    const onMsg = (ev: MessageEvent) => {
+      const d = ev.data as
+        | { __bridgeNet?: string; queryId?: string; payload?: { hook: boolean; seq: number; entries: unknown[] } }
+        | null;
+      if (!d || d.__bridgeNet !== 'data' || d.queryId !== queryId) return;
+      clearTimeout(timeout);
+      window.removeEventListener('message', onMsg);
+      resolve(d.payload ?? { hook: true, seq: 0, entries: [] });
+    };
+    window.addEventListener('message', onMsg);
+    window.postMessage({ __bridgeNet: 'collect', queryId, since: filter.since, urlRegex: filter.urlRegex }, '*');
+  });
+}
+
+const NET_HOOK_SCRIPT_ID = 'bridge-net-hook';
+const NET_HOOK_DEFAULT_PATTERNS = ['*://trends.google.com/*'];
+
+/**
+ * 页面网络监听（被动抓取页面自己发出的请求/响应体，不重发任何请求）。
+ *   - start：把 page-net-hook.js 以 document_start + MAIN world 注册成动态内容
+ *     脚本（先于页面脚本执行，能抓到页面初始化阶段的大请求）；传 tab_id 时对
+ *     已加载页面按需补注入，只影响后续请求。
+ *   - collect：拉取增量（since_seq 之后的、可选 URL 正则过滤），body 可截断。
+ *   - stop：注销动态脚本；已加载页面里的 hook 随文档销毁自然消失。
+ */
+async function netMonitor(params: Record<string, unknown>, clientId = ''): Promise<unknown> {
+  const action = String(params.action ?? '');
+  if (action === 'start') {
+    const patterns = Array.isArray(params.url_patterns) && params.url_patterns.length
+      ? (params.url_patterns as string[])
+      : NET_HOOK_DEFAULT_PATTERNS;
+    let registered = false;
+    let registration_error: string | null = null;
+    try {
+      await chrome.scripting.unregisterContentScripts({ ids: [NET_HOOK_SCRIPT_ID] });
+    } catch {
+      // 尚未注册过
+    }
+    try {
+      // 注意：此 Chrome 版本的 registerContentScripts 里 js 只接受 string[]（文件名），
+      // 与 chrome.scripting 类型定义（ScriptSource[]）不一致，运行时按字符串数组传。
+      await chrome.scripting.registerContentScripts([
+        {
+          id: NET_HOOK_SCRIPT_ID,
+          matches: patterns,
+          js: ['page-net-hook.js'] as unknown as chrome.scripting.ScriptSource[],
+          runAt: 'document_start',
+          world: 'MAIN',
+          persistAcrossSessions: false,
+        },
+      ]);
+      registered = true;
+    } catch (err) {
+      // 注册失败不阻断：按需注入兜底（丢 init 阶段请求，晚发请求仍可抓）
+      registration_error = err instanceof Error ? err.message : String(err);
+    }
+    let injected = false;
+    if (params.tab_id != null) {
+      const tab = await resolveTab(params.tab_id as number, clientId, requestedWindowId(params));
+      if (tab.id != null) {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          files: ['page-net-hook.js'],
+          world: 'MAIN',
+          injectImmediately: true,
+        });
+        injected = true;
+      }
+    }
+    return { ok: true, patterns, registered, registration_error, injected, build: 'NET1' };
+  }
+  if (action === 'stop') {
+    try {
+      await chrome.scripting.unregisterContentScripts({ ids: [NET_HOOK_SCRIPT_ID] });
+    } catch {
+      // 尚未注册过
+    }
+    return { ok: true };
+  }
+  if (action === 'collect') {
+    const tab = await resolveTab(params.tab_id as number | undefined, clientId, requestedWindowId(params));
+    if (tab.id == null) throw new Error('net_monitor collect requires tab_id');
+    const bodyMax = Number(params.body_max ?? 262144);
+    const filter = {
+      since: Number(params.since_seq ?? 0),
+      urlRegex: typeof params.url_regex === 'string' ? params.url_regex : '',
+    };
+    const [result] = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: netCollectOp,
+      args: [filter],
+    });
+    const payload = (result?.result ?? { hook: false, seq: 0, entries: [] }) as {
+      hook: boolean;
+      seq: number;
+      entries: Array<Record<string, unknown>>;
+    };
+    // 出口处再截一次 body，避免把 MB 级响应体原样搬过 WebSocket
+    const entries =
+      bodyMax > 0
+        ? payload.entries.map((e) => {
+            const body = typeof e.body === 'string' ? e.body : null;
+            if (body == null || body.length <= bodyMax) return e;
+            return { ...e, body: body.slice(0, bodyMax), truncated: true };
+          })
+        : payload.entries;
+    return { tab_id: tab.id, hook: payload.hook, seq: payload.seq, entries };
+  }
+  throw new Error(`net_monitor: unknown action ${action || '(empty)'}`);
 }
 
 /** 连接建立后向 server 上报现存 bridge 资源清单：server 重启后据此重建

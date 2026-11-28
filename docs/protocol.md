@@ -653,6 +653,54 @@ result：
 - `width` / `height`：视口尺寸；`chrome://` 等无法注入脚本的受限页面为 `null`（截图本身不受影响）。
 - 只截可见区域，不包含滚动到视口外的内容；需要看页面其他部分时先 `scroll` 再截。
 
+### net_monitor
+
+页面网络监听（被动）：把页面**自己发出**的请求/响应体记录进环形 buffer，供配方直接解析
+响应拿数据，而不是解析 DOM。hook 从不发起任何请求，响应只经 `response.clone()` tee 一份，
+页面完全无感。
+
+实现：`page-net-hook.js` 以 `document_start` + `world: 'MAIN'` 注入（`chrome.scripting`
+动态内容脚本，先于页面脚本执行，能抓到页面初始化阶段的大请求）；ISOLATED 世界经
+`window.postMessage` 查询 hook 拉取增量。站点无关，不解析任何业务数据。
+
+三个 action：
+
+**start** —— 注册动态内容脚本（幂等，重复 start 会先注销再注册）：
+
+```json
+{ "action": "start", "url_patterns": ["*://trends.google.com/*"], "tab_id": 7 }
+```
+
+- `url_patterns`：match pattern 列表，默认 `["*://trends.google.com/*"]`。
+- `tab_id`（可选）：对**已加载**页面按需补注入 hook（只影响后续请求；页面初始化阶段的
+  请求抓不到，配方应在 `new_tab` 之前 start）。
+- result：`{ "ok": true, "patterns": [...], "registered": true, "registration_error": null, "injected": false, "build": "NET1" }`
+- 注册失败（`registered: false` + `registration_error`）不视为错误：按需注入兜底仍然可用。
+  实测本 Chrome 版本的 `registerContentScripts` 里 `js` 只接受 `string[]`（文件名数组），
+  与 `chrome.scripting` 类型定义（`ScriptSource[]`）不一致，扩展按字符串数组传。
+- 窗口归属：`net_monitor` 与页面方法一样落在本 client 的默认窗口（参与任务窗口作用域，
+  空窗口集会触发 server 的 scope mismatch 拒绝）。
+
+**collect** —— 拉取增量：
+
+```json
+{ "action": "collect", "tab_id": 7, "since_seq": 0, "url_regex": "batchexecute", "body_max": 262144 }
+```
+
+- `since_seq`：只返回 `seq` 大于该值的条目（分页轮询用）。
+- `url_regex`：URL 过滤（JS 正则，非法则忽略）。
+- `body_max`：出口截断，默认 262144 字节，`0` 表示不截断（单条上限 2MB，环形共 64 条）。
+- result：`{ "tab_id": 7, "hook": true, "seq": 12, "entries": [ { "seq": 1, "url": "...", "method": "POST", "status": 200, "mime": "text/plain", "at": 2345, "bytes": 1638400, "body": "...", "truncated": false, "note": null } ] }`
+
+`hook: false` 表示页面里没有 hook（页面早于注册加载且未补注入）；`note` 说明响应体为何
+缺失（`mime-skipped` / `tee-failed` / `fetch-error` / `responseType:...`）。
+
+**stop** —— 注销动态脚本：`{ "action": "stop" }` → `{ "ok": true }`。
+
+约束：二进制 mime（image/audio/video/font/octet-stream）只记元信息不存体；注册窗口期内
+匹配 pattern 的所有标签页（含用户自己的）都会被记录，数据只进内存、随文档销毁，配方结束
+必须 stop。
+
 ## 服务端错误
 
 | error | 场景 |

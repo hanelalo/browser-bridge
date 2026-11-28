@@ -267,6 +267,26 @@ enum Cmd {
         #[arg(long)]
         tab: Option<i32>,
     },
+    /// 页面网络监听（被动抓取页面自己发出的请求/响应体，不重发请求）：start / stop / collect
+    NetMonitor {
+        /// start | stop | collect
+        action: String,
+        /// match pattern（start；可重复传，默认 *://trends.google.com/*）
+        #[arg(long = "url-pattern")]
+        url_patterns: Vec<String>,
+        /// 目标标签页（collect 必传；start 传了则对已加载页面补注入 hook）
+        #[arg(long)]
+        tab: Option<i32>,
+        /// 只返回 seq 大于该值的条目（collect）
+        #[arg(long, default_value_t = 0)]
+        since_seq: u64,
+        /// URL 过滤正则（collect）
+        #[arg(long)]
+        url_regex: Option<String>,
+        /// 出口 body 截断字节，0 不截断（collect，默认 262144）
+        #[arg(long, default_value_t = 262144)]
+        body_max: u64,
+    },
     /// 滚动窗口或指定滚动容器
     Scroll {
         /// 水平滚动量
@@ -641,6 +661,25 @@ async fn main() {
             ("press_key", params)
         }
         Cmd::RunScript { code, tab } => ("run_script", json!({ "code": code, "tab_id": tab })),
+        Cmd::NetMonitor {
+            action,
+            url_patterns,
+            tab,
+            since_seq,
+            url_regex,
+            body_max,
+        } => {
+            let mut params = json!({ "action": action, "tab_id": tab });
+            if !url_patterns.is_empty() {
+                params["url_patterns"] = json!(url_patterns);
+            }
+            params["since_seq"] = json!(since_seq);
+            if let Some(re) = url_regex {
+                params["url_regex"] = json!(re);
+            }
+            params["body_max"] = json!(body_max);
+            ("net_monitor", params)
+        }
         Cmd::Scroll {
             dx,
             dy,

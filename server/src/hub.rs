@@ -810,7 +810,7 @@ impl Hub {
                 && !request.bootstrap
                 && !matches!(
                     method,
-                    "new_window" | "close_auto_tabs" | "close_agent_window"
+                    "new_window" | "close_auto_tabs" | "close_agent_window" | "net_monitor"
                 )
             {
                 self.reply(

@@ -8,6 +8,12 @@
 //      并且先渲染空骨架行（总数也是占位值）再填充。
 //   4. 分页是纯前端：点击"下一页"不发请求，页面自带 `第 X – Y 行（共 N 行）`。
 //
+// 变体差异（2026-11 实测，旧记录见 docs/google-trends-lazy-loading.md）：
+//   - 章节标题"常见搜索查询"改为"关联的搜索"，子卡片"热门查询/热度上升的查询"
+//     改为"热门搜索/热度上升的搜索"；
+//   - 区域表表头"区域"改为"指数和 州"（US）/"指数和 国家/地区"（Worldwide）；
+//   - tbody 首行是只有 1 个空 td 的 aria-live 占位行，数据行变为 5 列（多一个操作菜单列）。
+//
 // 策略：尽早滚到查询卡片（不等图表）→ 区域先就绪先翻区域（藏在等查询数据的窗口里）
 //       → 查询两张表 + 图表就绪后翻页并解析 → 返回结构化结果。
 // 所有等待都是状态判据（内容非空 + 两次采样稳定），没有固定 sleep。
@@ -51,7 +57,7 @@
   const shellDeadline = Date.now() + 20000;
   while (Date.now() < shellDeadline) {
     sc = scrollRoot();
-    qHead = headOf(/常见搜索查询|related queries/i);
+    qHead = headOf(/常见搜索查询|关联的搜索|related (queries|searches)/i);
     if (sc && qHead) break;
     await sleep(100);
   }
@@ -64,11 +70,33 @@
     diag.mounted_at = now();
   }
 
-  // ---------- 表格解析 ----------
+  // ---------- 表格定位 / 解析 ----------
+  // 定位走双通道：先按卡片标题向上找表（标题跟着 Google 改版漂，但"标题-卡片-表"
+  // 的包含关系稳定）；再按表头正则兜底（表头也会漂，如区域表"区域"→"指数和 州"）。
   const headerOf = (t) => Array.from(t.querySelectorAll('thead th')).map((th) => clean(th.innerText)).join(' ');
   const tablesOf = (kind) =>
     Array.from(document.querySelectorAll('table')).filter((t) =>
-      kind === 'region' ? /区域|region/i.test(headerOf(t)) : /查询|query|term/i.test(headerOf(t)));
+      kind === 'region'
+        ? /区域|地区|州|国家|region|country|state/i.test(headerOf(t))
+        : /查询|query|term/i.test(headerOf(t)));
+  const cardTable = (re) => {
+    for (const h of document.querySelectorAll('h1,h2,h3,h4,[role=heading]')) {
+      if (h.getBoundingClientRect().width <= 0) continue;
+      if (!re.test(clean(h.innerText))) continue;
+      let el = h;
+      for (let i = 0; i < 15 && el; i++) {
+        el = el.parentElement;
+        if (!el) break;
+        const t = el.querySelector('table');
+        if (t) return t;
+      }
+    }
+    return null;
+  };
+  // 旧变体子卡片是"热门查询/热度上升的查询"，新变体是"热门搜索/热度上升的搜索"
+  const regionTable = () => cardTable(/按区域|by .*region/i) || tablesOf('region')[0] || null;
+  const topTable = () => cardTable(/热门搜索|热门查询|top queries/i) || tablesOf('query')[0] || null;
+  const risingTable = () => cardTable(/热度上升|rising/i) || tablesOf('query')[1] || null;
   // 数据单元格是否已有内容：骨架期 td 文本为空
   const contentRows = (t) => Array.from(t.querySelectorAll('tbody tr td:nth-child(2)')).filter((td) => clean(td.innerText)).length;
 
@@ -139,14 +167,14 @@
     };
   };
 
-  // 翻完一张表：每页重新按结构取节点（重渲染会替换 table），按 rank 去重
-  const collect = async (kind, index, parse) => {
+  // 翻完一张表：getTable 每页重新定位（重渲染会替换 table），按 rank 去重
+  const collect = async (getTable, parse) => {
     const seen = new Set();
     const rows = [];
     let total = null;
     let pages = 0;
     for (let p = 0; p < 40; p++) {
-      const table = tablesOf(kind)[index];
+      const table = getTable();
       if (!table) break;
       const parsed = Array.from(table.querySelectorAll('tbody tr')).map(parse).filter(Boolean);
       for (const r of parsed) if (!seen.has(r.rank)) { rows.push(r); seen.add(r.rank); }
@@ -163,7 +191,7 @@
       let changed = false;
       while (Date.now() < deadline) {
         await sleep(150);
-        const fresh = tablesOf(kind)[index];
+        const fresh = getTable();
         if (!fresh) continue;
         const f = clean((fresh.querySelectorAll('tbody tr')[1] || {}).innerText || '');
         if (f && f !== first) { changed = true; break; }
@@ -245,10 +273,20 @@
   let top = null;
   let rising = null;
   let chart = null;
-  let regionSig = '';
-  let regionStable = 0;
-  let querySig = '';
-  let queryStable = 0;
+  // 稳定性判定：同一签名连续两次采样一致才算就绪，防骨架/半填充误采
+  const stable = (sig, state) => {
+    if (sig === state.sig) state.stable++;
+    else { state.sig = sig; state.stable = 0; }
+    return state.stable >= 1;
+  };
+  const sigOf = (t) => {
+    const rg = rangeOf(t);
+    return contentRows(t) + ':' + (rg ? rg.total : '-');
+  };
+  const regionState = { sig: '', stable: 0 };
+  const topState = { sig: '', stable: 0 };
+  const risingState = { sig: '', stable: 0 };
+  let topDoneAt = null;
   const deadline = startedAt + 45000;
 
   while (now() < deadline) {
@@ -258,73 +296,66 @@
     }
 
     // 区域：先就绪先采（通常 4–8s），翻页完全藏在等查询数据的窗口里
-    const rTable = tablesOf('region')[0];
-    if (!region && rTable) {
-      const cr = contentRows(rTable);
-      const rg = rangeOf(rTable);
-      const sig = cr + ':' + (rg ? rg.total : '-');
-      if (cr > 0 && rg && rg.total >= cr) {
-        if (sig === regionSig) regionStable++;
-        else { regionSig = sig; regionStable = 0; }
-        if (regionStable >= 1) {
-          region = await collect('region', 0, parseRegion);
+    if (!region) {
+      const t = regionTable();
+      if (t) {
+        const cr = contentRows(t);
+        const rg = rangeOf(t);
+        if (cr > 0 && rg && rg.total >= cr && stable(sigOf(t), regionState)) {
+          region = await collect(regionTable, parseRegion);
           diag.regions_at = now();
           diag.region_pages = region.pages;
           diag.complete.regions = region.complete;
         }
-      } else {
-        regionStable = 0;
-        regionSig = sig;
       }
     }
 
-    // 查询：两张表都要有内容；单表变体则只采一张
-    const qTables = tablesOf('query');
-    if (!top && qTables.length >= 1) {
-      const need = Math.min(2, qTables.length);
-      const filled = qTables.slice(0, need).every((t) => contentRows(t) >= 1);
-      if (filled) {
-        const sig = qTables.slice(0, need).map(contentRows).join(',');
-        if (sig === querySig) queryStable++;
-        else { querySig = sig; queryStable = 0; }
-        if (queryStable >= 1) {
-          top = await collect('query', 0, parseQuery);
-          diag.top_pages = top.pages;
-          diag.complete.top = top.complete;
-          if (qTables.length >= 2) {
-            rising = await collect('query', 1, parseQuery);
-            diag.rising_pages = rising.pages;
-            diag.complete.rising = rising.complete;
-          }
-          diag.queries_at = now();
-        }
-      } else {
-        queryStable = 0;
-        querySig = '';
+    // 查询：top / rising 各自水合各自采；rising 等 top 采完再翻页，避免同屏两张表并发翻页
+    if (!top) {
+      const t = topTable();
+      if (t && contentRows(t) >= 1 && stable(sigOf(t), topState)) {
+        top = await collect(topTable, parseQuery);
+        diag.top_pages = top.pages;
+        diag.complete.top = top.complete;
+        topDoneAt = now();
+      }
+    }
+    if (top && !rising) {
+      const t = risingTable();
+      if (t && contentRows(t) >= 1 && stable(sigOf(t), risingState)) {
+        rising = await collect(risingTable, parseQuery);
+        diag.rising_pages = rising.pages;
+        diag.complete.rising = rising.complete;
+        diag.queries_at = now();
       }
     }
 
-    if (region && top && chart) break;
+    // rising 表存在但迟迟无内容（该查询可能没有上升榜）时，top 采完后最多多等 12s
+    const risingGaveUp = top && !rising && topDoneAt != null && now() - topDoneAt > 12000;
+    if (region && top && chart && (rising || !risingTable() || risingGaveUp)) break;
     await sleep(250);
   }
 
   // 收尾：到点仍没采的，若已有内容补采一次（不阻塞太久）
   if (!region) {
-    const t = tablesOf('region')[0];
+    const t = regionTable();
     if (t && contentRows(t) > 0) {
-      region = await collect('region', 0, parseRegion);
+      region = await collect(regionTable, parseRegion);
       diag.complete.regions = region.complete;
     }
   }
   if (!top) {
-    const qs = tablesOf('query');
-    if (qs.length && contentRows(qs[0]) > 0) {
-      top = await collect('query', 0, parseQuery);
+    const t = topTable();
+    if (t && contentRows(t) > 0) {
+      top = await collect(topTable, parseQuery);
       diag.complete.top = top.complete;
-      if (qs.length >= 2 && contentRows(tablesOf('query')[1]) > 0) {
-        rising = await collect('query', 1, parseQuery);
-        diag.complete.rising = rising.complete;
-      }
+    }
+  }
+  if (!rising) {
+    const t = risingTable();
+    if (t && contentRows(t) > 0) {
+      rising = await collect(risingTable, parseQuery);
+      diag.complete.rising = rising.complete;
     }
   }
 

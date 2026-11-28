@@ -520,3 +520,76 @@ bridge-core/src/recipes/
 2. **界面变体**：Gemini 版探索页存在无榜单的变体（`tables_available:false` 的既有 note 就是为此）。新配方应保留该语义，不要报错。
 3. **class 名不可依赖**：本方案只用了 `[role=img]`、`thead`、`aria-label`、`第 X – Y 行` 文案和 `h2/h3` 文本；混淆 class（`.Jh24Ne`、`.Z9Uqw`、`.VYi2zf`）作为兜底，需在每次版本变更后回归。
 4. **多词对比**：对比页的折线是多条 path（mask 序号对应词序），本次未验证新版对比页的懒挂载；接入前需单独跑一遍。
+
+---
+
+## 9. 2026-11 变体更新：标题/表头改名，定位改为"卡片标题优先"
+
+> 实测：`explore?q=chatgpt&geo=US&hl=zh-CN`（2026-11-28）。水合机制（懒挂载、骨架、
+> 纯前端分页、fXqlme）与第 1 节结论一致，未变；变的是文案。
+
+### 9.1 页面文案变化
+
+| 目标 | 2026-10 变体 | 2026-11 变体 |
+|---|---|---|
+| 章节标题 | `常见搜索查询` | `关联的搜索` |
+| 子卡片标题 | `热门查询` / `热度上升的查询` | `热门搜索` / `热度上升的搜索` |
+| 区域表表头 | 含 `区域` | `指数和 州`（geo=US）/ `指数和 国家/地区`（Worldwide） |
+| 查询表表头 | `查询 \| 搜索热度` | 不变（`查询 info \| 搜索热度 info \| 变化 info`） |
+| 翻页按钮 | `下一页` | `转到下一页`（旧正则仍命中） |
+
+行结构变化：tbody **首行是 aria-live 占位行**（只有 1 个空 td，解析时因 `c.length < 3` 自然跳过）；
+查询数据行从 4 列变 **5 列**（末尾多一个操作菜单列），`parseQuery` 只读 c[0..3]，不受影响。
+
+### 9.2 对采集脚本的影响与修复
+
+- 旧表头正则 `区域|region` 对新区域表头失配 → 区域榜全丢；章节标题失配 → 早期滚动不触发 →
+  热门/上升卡片永不挂载 → 全空（趋势曲线不受影响）。这就是 2026-11-28"googletrends 拿不到
+  热门/上升"的根因。
+- 修复（`googletrends.js`）：定位改为**双通道**——先按卡片标题向上找表
+  （`cardTable`，标题随改版漂但"标题-卡片-表"包含关系稳定），再按加宽后的表头正则兜底
+  （区域表加 `州|国家|地区|country|state`）。top/rising 各自独立水合、独立翻页
+  （旧版把两张表绑在一起等填充，一张空则两张都采不到）。
+- 验证（CLI 端到端，2026-11-28）：`chatgpt / US / today 1-m` 11.3s，top 43、rising 43、
+  regions 51（11 页），`complete` 全 true；`chatgpt / Worldwide` top 50、rising 50、
+  regions 89；`googletrends-compare` 不受影响。
+
+---
+
+## 10. 2026-11 采集架构升级：响应监听优先（net_monitor），DOM 解析降为兜底
+
+> 第 9 节的改版当天，采集架构也换掉了：与其继续追 DOM 文案，不如直接解析页面
+> 自己发的响应。前提是"监控"而非"重发"——扩展的 `net_monitor` 原语把页面自己
+> 发出的请求/响应体被动 tee 进页面内环形 buffer（MAIN world hook，document_start
+> 注入，先于页面脚本），配方脚本经 `window.postMessage` 拉取并解析。
+
+### 10.1 三块 wire format（2026-11-28 实测）
+
+`batchexecute` 响应外层 = `)]}'\n` + 若干段 `长度行\nJSON行`；按 rpcid 分：
+
+| rpcid | 内容 | payload（字符串化 JSON）结构 |
+|---|---|---|
+| `fXqlme` | 热门/上升双榜单 | `[[ [查询词, 上升榜, 热门榜] ]]`；上升行 = `[文本, 变化%, 交叉引用热度(-1=不在热门榜)]`，热门行 = `[文本, 热度0-100, 变化%]`；**一包即全量 50 行，免翻页** |
+| `g4kJzf` | 趋势时间线 | `[[ [查询词, null, null, 参考值, [点...]] ]]`；点 = `[未归一值, 热度0-100, [[开始ts],[结束ts]], false, 1]`；**日期是真时间戳，不再合成** |
+| `qrLOJd` | 区域榜全量 | `[[ [查询词, [ [geo_code, 地区名, 热度, false]... ]] ]]`；US 51 行 / Worldwide 88 行，**一包全量** |
+| `UZBRtc` | 区域地图 GeoJSON | FeatureCollection（geometry 占体积，属性只有 name/geo_code），采集用不到 |
+
+懒挂载机制未变：fXqlme 仍是 IntersectionObserver 触发（不滚动不发），g4kJzf/qrLOJd
+随页面加载就发。滚动兜底动作因此保留——滚一遍让卡片进视口，之后全部与 DOM 解耦。
+
+### 10.2 配方编排（googletrends.rs）
+
+注册 hook（失败不阻断）→ `new_tab` → 等壳 → 幂等 `start`（带 tab_id，注册失败时按需
+注入兜底）→ 跑 `googletrends_monitor.js`（35s deadline，内部含滚动兜底）→ 成功返回；
+失败 → `stop` → DOM 脚本（`googletrends.js`）兜底。实测：US 10.2s、Worldwide 15.3s，
+数值与页面渲染一致。
+
+### 10.3 踩过的坑（记下防止再犯）
+
+1. **`resolveTarget` 的 `pageMethods` 白名单**在 execute() 之前拦截方法，报错文本与
+   dispatcher 的 default 分支相同——"unknown method" 不一定是 dispatcher 发的。
+   新增指令必须两处同步（本轮排查花了很久，教训：先 grep 报错字符串的所有来源）。
+2. net_monitor 不能特批"空窗口"：任务窗口作用域一致性检查（hub 的
+   `task.windows != windows`）要求同一任务内窗口集稳定，必须落在本 client 默认窗口。
+3. `registerContentScripts` 的 `js` 形状以运行时 Chrome 为准（本版本只收 `string[]`），
+   注册失败要有 on-demand 注入兜底（丢 init 请求，晚发请求仍可抓）。

@@ -1,9 +1,18 @@
-//! Google Trends（新版探索页）：站点知识集中在 `googletrends.js`。
+//! Google Trends（新版探索页）：站点知识集中在 `googletrends.js` 与
+//! `googletrends_monitor.js`。
 //!
-//! 新版页面是"数据预取 + 卡片懒挂载"：查询卡片不进入视口时连 <table> 都不存在，
-//! 滚动容器还带 scroll-behavior:smooth。脚本先滚到卡片、关掉动画，再按状态等待
-//! 骨架填充，最后用页面自带的分页文案翻完榜单（纯前端）。
-//! 编排侧只做两件事：等页面壳就绪，然后跑一次采集脚本（脚本内部 45s deadline）。
+//! 采集分两层：
+//!   1. 响应监听（`googletrends_monitor.js` + 扩展的 net_monitor 原语）：hook 以
+//!      document_start 注入 MAIN world，被动 tee 页面自己发的 batchexecute 响应；
+//!      脚本经 postMessage 拉取 buffer，解析 g4kJzf（时间线）/ qrLOJd（区域）/
+//!      fXqlme（热门/上升）三块 wire format——数值精确、一包全量、免分页，
+//!      对 DOM 改版免疫。懒挂载卡片是可见性触发，脚本内保留滚动兜底。
+//!   2. DOM 解析兜底（`googletrends.js`）：hook 未生效（如扩展的 userScripts
+//!      开关被关）或页面变体没发 fXqlme 时退回解析表格，机制详见
+//!      docs/google-trends-lazy-loading.md。
+//!
+//! 编排侧：注册 hook → 开页 → 等壳就绪 → 监听脚本（35s deadline）→ 失败跑
+//! DOM 脚本（45s deadline）。
 
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -14,9 +23,12 @@ use crate::transport::{urlencode, Bridge};
 const DEFAULT_DATE: &str = "today 1-m";
 const DEFAULT_GEO: &str = "Worldwide";
 const SCRIPT: &str = include_str!("googletrends.js");
+const MONITOR_SCRIPT: &str = include_str!("googletrends_monitor.js");
 const COMPARE_SCRIPT: &str = include_str!("googletrends_compare.js");
 /// 页面内的采集脚本自带 45s 状态 deadline，外层给足余量
 const GOOGLE_TRENDS_SCRIPT_TIMEOUT: Duration = Duration::from_secs(120);
+/// 响应监听脚本自带 35s deadline（内部含滚动兜底），外层给足余量
+const GOOGLE_TRENDS_MONITOR_TIMEOUT: Duration = Duration::from_secs(60);
 /// 页面壳就绪的轮询次数（500ms/次，共 45s）
 const READY_POLLS: usize = 90;
 
@@ -144,6 +156,16 @@ fn trends_script(date_spec: &str) -> String {
     SCRIPT.replace("__DATE_SPEC__", &date_lit)
 }
 
+/// 响应监听脚本：日期取自 g4kJzf 的真实时间戳，无需注入 date。
+fn monitor_script() -> String {
+    MONITOR_SCRIPT.to_string()
+}
+
+/// 发一条 net_monitor 指令；失败不阻断主流程（hook 未生效时由 DOM 兜底）。
+async fn net_monitor_cmd(bridge: &mut Bridge, params: Value) {
+    let _ = bridge.request("gtnm", "net_monitor", params).await;
+}
+
 /// 等新标签页真正落到 trends.google.com 且应用壳起来。
 /// new_tab 在导航提交前就返回，直接跑采集脚本可能注入到空白文档。
 async fn wait_page_ready(bridge: &mut Bridge, tab_id: &Value) -> Result<(), String> {
@@ -221,7 +243,7 @@ fn shape_result(data: &Value, tab_id: Value, query: &str, date: &str, geo: &str)
     });
     if !tables_available {
         out["note"] = json!(
-            "当前会话 Google 显示的是 Gemini 变体界面，热门/上升关键词表未渲染（趋势数据不受影响）；如在经典界面下运行则会返回完整表格"
+            "未获取到热门/上升查询表：页面变体可能未渲染榜单，或该查询没有相关数据（趋势数据不受影响）"
         );
     }
     out
@@ -229,6 +251,15 @@ fn shape_result(data: &Value, tab_id: Value, query: &str, date: &str, geo: &str)
 
 /// 打开新版探索页并采集：趋势序列 + 热门/上升查询 + 地区热度。
 /// 返回 `{ "tab_id": ..., "query": ..., "date": ..., "geo": ..., "trend": [...], "top": [...], "rising": [...], "regions": [...] }`。
+///
+/// 采集分两层：
+///   1. 响应监听（net_monitor + googletrends_monitor.js）：被动解析页面自己发的
+///      batchexecute 响应（g4kJzf 时间线 / qrLOJd 区域 / fXqlme 双榜单），
+///      数值精确、免分页、对 DOM 改版免疫。懒挂载卡片仍是可见性触发，
+///      脚本内含滚动兜底。
+///   2. DOM 解析兜底（googletrends.js）：hook 未生效（如 userScripts 开关关闭）
+///      或监听没拿到榜单时，退回解析页面表格。
+///
 /// 页面壳或图表始终不出现时换新标签页重试一次；表格缺失不算失败（无数据词本来就可能没有榜单）。
 pub async fn googletrends(
     bridge: &mut Bridge,
@@ -248,8 +279,12 @@ pub async fn googletrends(
         urlencode(&date),
         urlencode(geo)
     );
+    let monitor = monitor_script();
     let script = trends_script(&date);
     let mut failure = String::from("未获取到趋势数据");
+
+    // 注册 document_start hook（失败不阻断：tab 内按需注入兜底，晚发请求仍可抓）
+    net_monitor_cmd(bridge, json!({ "action": "start" })).await;
 
     for attempt in 0..2 {
         let nav = bridge
@@ -266,6 +301,34 @@ pub async fn googletrends(
             failure = err;
             continue;
         }
+
+        // 幂等 start：注册成功时 hook 已在页面（document_start），重复注入无害；
+        // 注册失败时此处对已加载页面按需注入，滚动触发的 fXqlme 仍可抓到。
+        net_monitor_cmd(bridge, json!({ "action": "start", "tab_id": tab_id })).await;
+
+        // 第一层：响应监听
+        if let Ok(resp) = bridge
+            .request_with_timeout(
+                "gt2",
+                "run_script",
+                json!({ "code": monitor, "tab_id": tab_id }),
+                GOOGLE_TRENDS_MONITOR_TIMEOUT,
+            )
+            .await
+        {
+            let data = resp.get("result").cloned().unwrap_or(Value::Null);
+            let tables_ok = data
+                .get("tables_available")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if tables_ok {
+                net_monitor_cmd(bridge, json!({ "action": "stop" })).await;
+                schedule_auto_close(bridge, None, &tab_id).await;
+                return Ok(shape_result(&data, tab_id, query, &date, geo));
+            }
+        }
+        // 监听层没拿到榜单（hook 未安装 / 页面变体无 fXqlme）→ 停注册，走 DOM 兜底
+        net_monitor_cmd(bridge, json!({ "action": "stop" })).await;
 
         let result = bridge
             .request_with_timeout(
