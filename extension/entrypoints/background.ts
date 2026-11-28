@@ -7,6 +7,9 @@ const SERVER_URL =
 let ws: WebSocket | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let pingTimer: ReturnType<typeof setInterval> | null = null;
+// pong 看门狗：ping 只发不验时，TCP half-open（如系统睡眠唤醒）会让 send() 静默
+// 写进死 socket，readyState 一直是 OPEN，连接"假活"十几分钟才被 TCP 重传超时拆穿。
+let pongTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectDelayMs = 500;
 let status: 'connecting' | 'connected' | 'disconnected' = 'disconnected';
 // Chrome documents a maximum of two captureVisibleTab calls per second. Keep
@@ -318,6 +321,13 @@ function startPing(socket: WebSocket): void {
   pingTimer = setInterval(() => {
     if (socket.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify({ id: `ping-${Date.now()}`, method: 'ping', params: {} }));
+      // 5 秒内没等到 pong 视为死连接（half-open 时 readyState 一直是 OPEN），
+      // 主动 close 触发 onclose，走既有退避重连 + offscreen 唤醒路径。
+      if (pongTimer) clearTimeout(pongTimer);
+      pongTimer = setTimeout(() => {
+        pongTimer = null;
+        if (socket.readyState === WebSocket.OPEN) socket.close();
+      }, 5_000);
     }
   }, 15_000);
 }
@@ -326,6 +336,10 @@ function stopPing(): void {
   if (pingTimer) {
     clearInterval(pingTimer);
     pingTimer = null;
+  }
+  if (pongTimer) {
+    clearTimeout(pongTimer);
+    pongTimer = null;
   }
 }
 
@@ -350,6 +364,14 @@ async function handleMessage(socket: WebSocket, raw: string): Promise<void> {
   }
   if (!msg || typeof msg !== 'object') return;
   if (settleSnapshot(msg)) return;
+  // ping 的 pong 响应（无 method）：喂看门狗
+  if (typeof msg.id === 'string' && msg.id.startsWith('ping-')) {
+    if (pongTimer) {
+      clearTimeout(pongTimer);
+      pongTimer = null;
+    }
+    return;
+  }
   if (typeof msg.id !== 'string') return;
   // 没有 method 的是服务端响应（如 pong），忽略
   if (typeof msg.method !== 'string') return;
@@ -2064,6 +2086,12 @@ chrome.runtime.onMessage.addListener(
 );
 
 export default defineBackground(() => {
+  // 系统从睡眠唤醒：worker 可能已被终止且 onclose 没机会执行（offscreen 唤醒源
+  // 不会被创建），socket 也可能是半开的。idle 事件是唯一能精准命中这个场景的
+  // 唤醒入口，监听器必须在 worker 启动时同步注册才有资格把它叫醒。
+  chrome.idle.onStateChanged.addListener((state) => {
+    if (state === 'active') connect();
+  });
   stateReady = restoreState();
   void stateReady.then(() => {
     connect();

@@ -107,10 +107,13 @@ struct Hub {
     tracked_windows: HashMap<i64, Instant>,
     sequence: u64,
     epoch: u128,
+    /// 进程启动时刻，用于给日志打相对时间戳（风暴持续时间一目了然）。
+    boot: Instant,
 }
 impl Hub {
     fn new() -> Self {
         Self {
+            boot: Instant::now(),
             conns: HashMap::new(),
             extension: None,
             extension_instance: None,
@@ -213,7 +216,11 @@ impl Hub {
                     self.extension = Some(conn_id);
                     self.extension_instance = Some(identity.clone());
                 }
-                eprintln!("[hub] #{conn_id} registered as {role:?} {name:?}");
+                // client_id 是扩展实例身份：区分"同实例重连"与"多副本互踢重连风暴"
+                eprintln!(
+                    "[hub {:>8.1}s] #{conn_id} registered as {role:?} {name:?} identity={identity}",
+                    self.boot.elapsed().as_secs_f64()
+                );
                 self.conns.insert(
                     conn_id,
                     Conn {
@@ -250,6 +257,17 @@ impl Hub {
     }
     fn disconnect(&mut self, conn: u64) {
         let is_extension = self.extension == Some(conn);
+        // 之前不打日志，"注册完秒死"的重连风暴完全不可见。
+        // 注意被新实例踢掉的旧扩展走 Register 里的 take() 再进来，is_extension 已为 false，
+        // 所以按 role 标注而不是按"是否在槽上"。
+        if let Some(c) = self.conns.get(&conn) {
+            eprintln!(
+                "[hub {:>8.1}s] #{conn} disconnected ({:?} {})",
+                self.boot.elapsed().as_secs_f64(),
+                c.role,
+                c.client_id
+            );
+        }
         self.conns.remove(&conn);
         if is_extension {
             self.extension = None;
