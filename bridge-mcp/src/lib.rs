@@ -1663,9 +1663,16 @@ impl BridgeMcp {
 #[tool_handler(router = Self::tool_router())]
 impl rmcp::ServerHandler for BridgeMcp {
     /// opencode 1.18.x 的 MCP 客户端对 2026-07-28 协议（server/discover + resultType
-    /// 包装）与 rmcp 3.1.0 的实现不兼容：探测成功后跳过 initialize 直接发 tools/list，
+    /// 包装）与 rmcp 的实现不兼容：探测成功后跳过 initialize 直接发 tools/list，
     /// 响应解析失败导致 "Failed to get tools"。
     /// 这里只声明到 2025-11-25，让客户端回退到经典的 initialize 握手流程。
+    ///
+    /// 注意：新版客户端（如 Claude Code 2.1.x）总会先发 server/discover 探测。
+    /// 探测请求会因版本不在列表里被拒（-32022 "Unsupported protocol version"），
+    /// 客户端随即回退 initialize——这依赖 rmcp >= 3.12 把 discover 当作可失败
+    /// 的 bootstrap 探测（3.1.x 会在探测后永久要求每个请求带 `_meta`，
+    /// 导致回退后的 tools/list 报 "_meta is missing or has malformed required fields"）。
+    /// 升级 rmcp 时不要把版本退回 3.1.x。
     fn supported_protocol_versions(
         &self,
     ) -> std::borrow::Cow<'static, [rmcp::model::ProtocolVersion]> {
