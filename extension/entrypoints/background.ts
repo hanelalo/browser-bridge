@@ -1055,12 +1055,20 @@ async function ensureAgentWindowOnce(clientId: string): Promise<number> {
       agentWindows.delete(clientId);
     }
   }
+  // macOS 上 focused:false 创建仍会把 Chrome 应用激活到最前（Chromium 老 bug，
+  // crbug 122541）：先以 minimized 创建避开焦点窃取，再立刻恢复 normal 但不聚焦。
   const win = await chrome.windows.create({
     url: 'chrome://newtab',
     type: 'normal',
     focused: false,
+    state: 'minimized',
   });
   if (win?.id == null) throw new Error('failed to create agent window');
+  try {
+    await chrome.windows.update(win.id, { state: 'normal', focused: false });
+  } catch {
+    // 恢复失败就留在最小化；screenshot 等需要可见窗口的操作会按需恢复
+  }
   trackBridgeWindow(win.id);
   agentWindows.set(clientId, win.id);
   void saveAgentWindows();
@@ -1596,6 +1604,20 @@ async function screenshot(params: Record<string, unknown>, clientId = ''): Promi
   // captureVisibleTab 只截窗口的激活标签页：目标 tab 若不是激活页先激活
   if (tab.active !== true) {
     await chrome.tabs.update(tab.id, { active: true });
+  }
+  // 窗口最小化时 captureVisibleTab 拿不到内容：先恢复成普通窗口（不聚焦）
+  if (tab.windowId != null) {
+    try {
+      const win = await chrome.windows.get(tab.windowId);
+      if (win.state === 'minimized') {
+        await chrome.windows.update(tab.windowId, {
+          state: 'normal',
+          focused: params.foreground === true,
+        });
+      }
+    } catch {
+      // 窗口可能已关闭，忽略
+    }
   }
   // 可选：把窗口拉到前台，避免被其他窗口遮挡时截到别的内容
   if (params.foreground === true && tab.windowId != null) {
