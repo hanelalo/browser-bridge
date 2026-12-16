@@ -117,9 +117,11 @@ cargo run -- screenshot --out shot.png
 
 **标签页管理**：`click` 点击锚点链接默认在当前标签页打开（自动覆盖 `target="_blank"`），需要新开时用 `--new-tab`（由扩展创建标签页，响应会返回新标签页的 `tab_id`，便于链式操作）。`new-tab` 指令和 `click --new-tab` 打开的标签页都会被扩展记录，流程结束后可用 `close-auto-tabs` 一键清理，不会误关你手动打开的标签页。
 
+**页面保留与回收**：CLI 和 MCP 的站点配方在成功、失败或换页重试时都保留标签页，方便复用 `tab_id` 或排查失败原因。server 统一管理 Bridge 创建的资源。新建前，若已有 20 个标签页，淘汰最久未使用的 5 个。新建窗口前，若已有 5 个窗口，淘汰最久未使用的 3 个。淘汰时没有在用保护。
+
 ### close-auto-tabs
 
-清理"自动打开的标签页"，需要**单独执行**（CLI 手动调用，或 MCP 流程在收尾时调用一次），不会误关手动打开的标签页。支持**多 agent 隔离**：
+可由 CLI 手动调用，或由 agent 在整个流程收尾时调用。server 按关闭结果释放容量。CLI 与 MCP 的清理范围不同。
 
 - **MCP（`close_auto_tabs` 工具）**：每个 MCP 进程启动时生成独立身份（`mcp-<pid>-<nanos>`），只清理**本进程创建**的标签页，不会误关其他 agent 正在用的标签页；任务结束后可再调 `close_agent_window` 关闭自己的专用窗口（连同窗口内标签页一并释放）
 - **CLI（`close-auto-tabs`）**：作为人工管理入口，清理全部自动标签页（不管是谁创建的）
@@ -131,7 +133,7 @@ cargo run -- googletrends 'ai image'
 cargo run -- close-auto-tabs   # 关闭刚才 googletrends 开的标签页
 ```
 
-**不会被清理的**：手动开的标签页（如 Sitemap Monitor）、以及 `navigate` / `googlesearch` / `redditsearch` 复用的当前标签页（这些不新开 tab，属于"工作标签页"，留着是正常的）。
+手动打开的标签页不在清理范围内。`navigate` / `googlesearch` / `redditsearch` 复用标签页时不会改变它原有的清理归属。
 
 ### get-page-markdown
 
@@ -305,7 +307,7 @@ cargo run -p bridge-client -- oldgoogletrends 'ai image detector' --date 'now 7-
 - `top` / `rising`：`[{ rank, query, interest, change }]`，自动翻完页面榜单。热门查询有 `interest`、`change: null`；上升查询有增长百分比或 `breakout`，`interest: null`（经典版不提供上升查询的独立热度）。
 - `regions`：`[{ rank, region, geo_code, interest }]`，保留页面榜单顺序；页面未提供地区码时 `geo_code` 为 `null`。
 - `top_table_available` / `rising_table_available` / `tables_available` / `regions_available` 表示对应数据读取成功；正常空榜单也为 `true`。加载、切换或分页失败会附 `errors`，保留已采集的部分行，对应 available 为 `false`；趋势表格未加载则整条指令报错。
-- 每次新建标签页；成功后可用 `close-auto-tabs` 清理，失败时自动关闭本次标签页。原有 `googletrends` 继续用于新版页面。
+- 每次新建标签页，成功或失败后均保留。原有 `googletrends` 继续用于新版页面。
 
 配方验证：`cargo test --workspace` 和 `node --test bridge-core/tests/oldgoogletrends.test.mjs`。
 
@@ -336,7 +338,7 @@ cargo run -- oldgoogletrends-compare 'coffee' 'tea' --date 'now 7-d' --geo World
 - `--date` 与 `oldgoogletrends` 一致（支持 `now 7-d` 等）；`--geo` 默认 `Worldwide`，经典版全球查询不发送 `geo=Worldwide`。
 - `trend` 每条 `{ date, value }`，`date` 保留页面时间标签（如 `10月10日 13:00`）；无数据词整列为 `0`；页面提示数据不足时各词 `trend` 为空数组并附 `note`。
 - 最多 5 个关键词，单个词内不能含逗号；CLI 的 `terms` 同样支持逗号分隔写法。
-- 每次新建标签页；成功后可用 `close-auto-tabs` 清理，失败时自动关闭本次标签页。
+- 每次新建标签页，成功或失败后均保留。
 
 配方验证：`cargo test --workspace` 和 `node --test bridge-core/tests/oldgoogletrends_compare.test.mjs`。
 
@@ -378,7 +380,7 @@ bridge-mcp/               # MCP server（stdio，每个指令一个 tool）
 - Chrome 没在运行会自动拉起默认 Chrome（共享 profile），等扩展连上后重试（最长约 30 秒）；
 - 每个 agent（`mcp-` 身份）默认拥有一个**专用浏览器窗口**：标签页默认开在那里，不占你正在看的窗口、不抢焦点；工具也可传 `window_id` 在多个窗口间调度。
 - server 全局最多同时执行 3 个任务，同一个窗口同时只执行 1 个任务；站点配方会持有窗口任务租约直到流程结束。
-- MCP 结束或断线不会退出共享 Chrome；窗口清理由显式工具调用发起，并经过 server 调度；
+- MCP 结束或断线不会退出共享 Chrome；可按需显式关闭窗口，容量不足时由 server 淘汰。
 - 工具列表：`list_tabs` / `close_tab` / `close_auto_tabs` / `close_agent_window` / `new_tab` / `activate_tab` / `navigate` / `click` / `click_at` / `press_key` / `scroll` / `set_value` / `upload_file` / `check` / `select_option` / `clear` / `get_value` / `scrape` / `run_script` / `get_page_content` / `get_page_markdown` / `get_a11y_tree` / `screenshot` / `googlesearch` / `redditsearch` / `youtubesearch` / `youtubeinfo` / `youtuberinfo` / `googletrends` / `oldgoogletrends` / `googletrends_compare` / `oldgoogletrends_compare`。
 
 ### MCP over HTTP（可选）

@@ -401,7 +401,7 @@ async function handleMessage(socket: WebSocket, raw: string): Promise<void> {
       send(socket, { id: msg.id, success: true, result: await execute(msg.method, msg.params ?? {}, clientId) });
       return;
     }
-    // server 直发的资源管理指令（延迟关闭、容量逐出）：不带 _window_ids、
+    // server 直发的容量逐出指令：不带 _window_ids、
     // 不经 resolve+admit、不占执行容量。带 _window_ids 的是普通客户端指令，走正常准入。
     const directParams = (msg.params ?? {}) as Record<string, unknown>;
     if (

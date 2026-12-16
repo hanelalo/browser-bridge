@@ -58,12 +58,15 @@ server 为 bridge 自建的窗口和标签页维护资源队列（只统计经�
 
 - **窗口队列**：容量 5，记录 `window_id` 与最近一次使用时间（任何指令解析命中该窗口即刷新）。来源包括 agent/CLI 专用窗口、`new_window`。
 - **标签页队列**：容量 20，记录 `tab_id`、所属 `window_id` 与最近一次使用时间。来源包括 `new_tab`、`new_window` 的首个标签页、默认窗口引导的初始标签页、`click --new-tab`。
-- **逐出**：`new_tab` / `new_window` / `click --new-tab`（以及默认窗口引导）放行前检查容量——tab 队列满 20 时先关闭最旧的 5 个标签页；窗口队列满 5 时（新建窗口场景）先关闭最旧的 3 个窗口。逐出是发射后不管的直发 `close_tab` / `close_window`，不占用任务调度额度；严格按最旧逐出，不做"在用保护"，正被任务使用的资源被逐出时该任务会收到失败。直发关闭（含配方结束后的延迟关闭）在发射时同步回收对应记录，不残留死条目。
+- **逐出**：`new_tab` / `new_window` / `click --new-tab`（以及默认窗口引导）放行前检查容量——tab 队列满 20 时先关闭最旧的 5 个标签页；窗口队列满 5 时（新建窗口场景）先关闭最旧的 3 个窗口。逐出是发射后不管的直发 `close_tab` / `close_window`，不占用任务调度额度；严格按最旧逐出，不做"在用保护"，正被任务使用的资源被逐出时该任务会收到失败。server 发送逐出指令时同步移除对应记录。
+- **配方结束与重试**：无论采集成功、失败还是换页重试，配方都保留已打开的标签页。释放任务租约不影响资源登记。已登记的标签页和窗口仍受容量限制，也可由调用方显式关闭。
 - **级联**：标签页被关闭后其所在窗口可能随之关闭（Chrome 行为）。扩展通过 `_window_removed` 通知 server，server 把该窗口连同其标签页记录一并移除。
 - **隔离强制**：除 `new_window`、`close_auto_tabs`、`close_agent_window` 外，任何指令解析命中的窗口都必须是 bridge 自建窗口，否则报错 `bridge may only operate on windows it created...`。这意味着 bridge 不能读写或关闭用户自己的窗口与标签页；指定 `tab_id` 时其所在窗口也必须是 bridge 自建的。
 - **对账**：扩展连接建立后发送内部消息 `_bridge_inventory`（`{ windows: [...], tabs: [{ tab_id, window_id }] }`），server 据此**全量重建**资源队列（server 重启后队列不丢对已有 bridge 窗口的识别；同时清掉 server 侧已失效的窗口/标签页记录，如离线期间被关闭的资源）。客户端不能调用该内部方法。
 
-`new_tab` 与 `click --new-tab` 的响应带 `window_id`（新标签页所在窗口），供 server 记账；`close_tab` / `close_window` / `close_auto_tabs` 成功后 server 回收对应记录。
+`new_tab` 与 `click --new-tab` 的响应带 `window_id`（新标签页所在窗口），供 server 记账。
+
+agent 显式清理时，server 根据 `close_tab` / `close_auto_tabs` 的成功响应移除已关闭的标签页。收到 `close_window` / `close_agent_window` 的成功响应（`closed: true`）或扩展的 `_window_removed` 通知时，server 移除窗口和所属标签页的记录。两者先到先回收，重复通知不影响其他窗口。通知先到时，关闭指令仍等待扩展返回执行结果。
 
 ## 请求
 
@@ -152,24 +155,6 @@ result：
 ```json
 { "closed": true, "tab_id": 7 }
 ```
-
-### schedule_tab_close
-
-调度延迟关闭：`delay_ms` 毫秒后由 server 主动对该标签页执行一次 `close_tab`。配方类任务在结果返回后用它延迟关闭自己打开的标签页（随机 10~20 秒），调用方可立即拿到结果退出，定时不占用任务租约与窗口锁，也不绑定调用方连接生命周期。
-
-params：
-
-```json
-{ "tab_id": 7, "delay_ms": 15000 }
-```
-
-`tab_id` 必填；`delay_ms` 可选（缺省 15000，服务端 clamp 到 1000~120000）。server 立即应答：
-
-```json
-{ "scheduled": true, "tab_id": 7, "delay_ms": 15000 }
-```
-
-到期后 server 直接向扩展发送 `close_tab`（发射后不管，不经过任务调度；标签页已被手动关闭时扩展返回错误并被忽略）。条目只存内存，server 重启即丢失（标签页留着，可用 `close_auto_tabs` 兜底清理）；待关闭条目上限 1024，超限丢弃最旧。
 
 ### close_auto_tabs
 

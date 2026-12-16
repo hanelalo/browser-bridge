@@ -559,55 +559,67 @@ fn window_task_snapshot_splits_running_and_pending_for_one_window() {
     assert!(empty["pending"].as_array().unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn scheduled_tab_close_fires_after_delay_without_task_scheduling() {
+#[test]
+fn agent_tab_cleanup_frees_only_closed_slots_before_admission() {
     let mut f = Fixture::new();
-    f.request(
-        2,
-        "s1",
-        "schedule_tab_close",
-        json!({"tab_id": 42, "delay_ms": 1000}),
+    let tabs: Vec<_> = (70..90)
+        .map(|id| json!({"tab_id":id,"window_id":7}))
+        .collect();
+    f.hub
+        .reconcile_inventory(&json!({"windows":[7],"tabs":tabs}));
+    f.request(2, "cleanup", "close_auto_tabs", json!({"owner":"mcp-a"}));
+    let resolve = recv(&mut f.browser);
+    f.respond(
+        &resolve,
+        json!({"window_ids":[7],"params":{"owner":"mcp-a","_tabs":[
+            {"tab_id":70,"window_id":7},{"tab_id":71,"window_id":7}
+        ]}}),
     );
-    let reply = recv(&mut f.a);
-    assert_eq!(reply.success, Some(true));
-    assert_eq!(reply.result.as_ref().unwrap()["scheduled"], json!(true));
-    assert_eq!(reply.result.as_ref().unwrap()["tab_id"], json!(42));
-    assert_eq!(reply.result.as_ref().unwrap()["delay_ms"], json!(1000));
-
-    // 未到期：不向扩展发送任何指令
-    f.hub.tick();
-    assert!(f.browser.try_recv().is_err());
-
-    // 到期后：直接向扩展发 close_tab（发射后不管，不走 _resolve_target / 任务队列）
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    f.hub.tick();
-    let close = recv(&mut f.browser);
-    assert_eq!(close.method.as_deref(), Some("close_tab"));
-    assert_eq!(close.params.as_ref().unwrap()["tab_id"], json!(42));
+    let cleanup = recv(&mut f.browser);
+    assert_eq!(f.hub.tracked_tabs.len(), 20);
+    f.respond(&cleanup, json!({"closed":[70,71]}));
+    assert!(recv(&mut f.a).success.unwrap());
+    assert_eq!(f.hub.tracked_tabs.len(), 18);
+    assert!(!f.hub.tracked_tabs.contains_key(&70));
+    assert!(!f.hub.tracked_tabs.contains_key(&71));
+    // 空出的名额可直接使用，不应再触发一轮逐出。
+    f.request(3, "next", "new_tab", json!({"window_id":7}));
+    assert_eq!(
+        recv(&mut f.browser).method.as_deref(),
+        Some("_resolve_target")
+    );
 }
 
-#[tokio::test]
-async fn scheduled_tab_close_waits_for_extension_reconnect() {
-    let mut f = Fixture::new();
-    f.request(2, "s1", "schedule_tab_close", json!({"tab_id": 7}));
-    let reply = recv(&mut f.a);
-    assert_eq!(reply.result.as_ref().unwrap()["delay_ms"], json!(15000));
-    // 扩展离线：到期条目保留，等重连后再执行
-    let ext = f.hub.extension.take();
-    f.hub.tick();
-    assert!(f.browser.try_recv().is_err());
-    f.hub.extension = ext;
-    // 把到期时刻拨到过去：直接改写队列条目模拟时间流逝
-    let mut entries: VecDeque<(Instant, i64)> = std::mem::take(&mut f.hub.pending_closes);
-    for (at, tab) in entries.iter_mut() {
-        *at = Instant::now() - Duration::from_millis(1);
-        assert_eq!(*tab, 7);
+#[test]
+fn agent_window_cleanup_reclaims_capacity_in_either_event_order() {
+    for notification_first in [false, true] {
+        let mut f = Fixture::new();
+        f.hub.reconcile_inventory(&json!({"windows":[7,8],"tabs":[
+            {"tab_id":70,"window_id":7},{"tab_id":71,"window_id":7},{"tab_id":80,"window_id":8}
+        ]}));
+        f.request(2, "cleanup", "close_agent_window", json!({"owner":"mcp-a"}));
+        let resolve = recv(&mut f.browser);
+        f.respond(
+            &resolve,
+            json!({"window_ids":[7],"params":{"window_id":7,"owner":"mcp-a","_resolved":true}}),
+        );
+        let cleanup = recv(&mut f.browser);
+        let result = json!({"closed":true,"window_id":7});
+        for notify in [notification_first, !notification_first] {
+            if notify {
+                f.request(1, "removed", "_window_removed", json!({"window_id":7}));
+            } else {
+                f.respond(&cleanup, result.clone());
+            }
+            assert_eq!(f.hub.tracked_windows.len(), 1);
+            assert!(f.hub.tracked_windows.contains_key(&8));
+            assert_eq!(f.hub.tracked_tabs.len(), 1);
+            assert!(f.hub.tracked_tabs.contains_key(&80));
+        }
+        assert_eq!(recv(&mut f.a).result, Some(result));
+        assert!(f.a.try_recv().is_err());
+        assert!(f.hub.tasks.is_empty());
     }
-    f.hub.pending_closes = entries;
-    f.hub.tick();
-    let close = recv(&mut f.browser);
-    assert_eq!(close.method.as_deref(), Some("close_tab"));
-    assert_eq!(close.params.as_ref().unwrap()["tab_id"], json!(7));
 }
 
 #[test]

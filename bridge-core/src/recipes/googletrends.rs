@@ -17,7 +17,6 @@
 use serde_json::{json, Value};
 use std::time::Duration;
 
-use super::schedule_auto_close;
 use crate::transport::{urlencode, Bridge};
 
 const DEFAULT_DATE: &str = "today 1-m";
@@ -201,13 +200,6 @@ async fn wait_page_ready(bridge: &mut Bridge, tab_id: &Value) -> Result<(), Stri
     Err("Google Trends 页面未就绪（可能被限制或需要验证）".into())
 }
 
-/// 关掉本次开的标签页；失败不影响主流程。
-async fn close_tab_quietly(bridge: &mut Bridge, tab_id: &Value) {
-    let _ = bridge
-        .request("gt-close", "close_tab", json!({ "tab_id": tab_id }))
-        .await;
-}
-
 fn shape_result(data: &Value, tab_id: Value, query: &str, date: &str, geo: &str) -> Value {
     let top_table_available = data
         .get("top_table_available")
@@ -297,7 +289,6 @@ pub async fn googletrends(
         }
 
         if let Err(err) = wait_page_ready(bridge, &tab_id).await {
-            close_tab_quietly(bridge, &tab_id).await;
             failure = err;
             continue;
         }
@@ -323,7 +314,6 @@ pub async fn googletrends(
                 .unwrap_or(false);
             if tables_ok {
                 net_monitor_cmd(bridge, json!({ "action": "stop" })).await;
-                schedule_auto_close(bridge, None, &tab_id).await;
                 return Ok(shape_result(&data, tab_id, query, &date, geo));
             }
         }
@@ -341,7 +331,6 @@ pub async fn googletrends(
         let data = match result {
             Ok(resp) => resp.get("result").cloned().unwrap_or(Value::Null),
             Err(err) => {
-                close_tab_quietly(bridge, &tab_id).await;
                 failure = err;
                 if attempt == 1 {
                     break;
@@ -352,7 +341,6 @@ pub async fn googletrends(
 
         // 脚本只在致命场景返回 error（页面壳没找到 / 图表没出来），都值得换新标签页再试
         if let Some(err) = data.get("error").and_then(Value::as_str) {
-            close_tab_quietly(bridge, &tab_id).await;
             failure = err.to_string();
             if attempt == 1 {
                 break;
@@ -360,8 +348,6 @@ pub async fn googletrends(
             continue;
         }
 
-        // 配方自开标签页：成功结果返回后调度延迟关闭（失败路径已立即 close_tab_quietly）
-        schedule_auto_close(bridge, None, &tab_id).await;
         return Ok(shape_result(&data, tab_id, query, &date, geo));
     }
 
@@ -422,7 +408,6 @@ pub async fn googletrends_compare(
         }
 
         if let Err(err) = wait_page_ready(bridge, &tab_id).await {
-            close_tab_quietly(bridge, &tab_id).await;
             failure = err;
             continue;
         }
@@ -438,7 +423,6 @@ pub async fn googletrends_compare(
         let data = match result {
             Ok(resp) => resp.get("result").cloned().unwrap_or(Value::Null),
             Err(err) => {
-                close_tab_quietly(bridge, &tab_id).await;
                 failure = err;
                 if attempt == 1 {
                     break;
@@ -449,7 +433,6 @@ pub async fn googletrends_compare(
 
         // 只在页面/图表始终不出现时重试（脚本 error），数据为空不算失败
         if let Some(err) = data.get("error").and_then(Value::as_str) {
-            close_tab_quietly(bridge, &tab_id).await;
             failure = err.to_string();
             if attempt == 1 {
                 break;
@@ -457,8 +440,6 @@ pub async fn googletrends_compare(
             continue;
         }
 
-        // 配方自开标签页：成功结果返回后调度延迟关闭（失败路径已立即 close_tab_quietly）
-        schedule_auto_close(bridge, None, &tab_id).await;
         return Ok(json!({
             "tab_id": tab_id,
             "terms": terms,

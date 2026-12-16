@@ -458,14 +458,14 @@ bridge-core/src/recipes/
 - CLI / MCP 名称不变：`googletrends`（`cargo run -- googletrends '...' --date ... --geo ...`）
 - 输出为增量兼容：新增 `regions_available` 与 `hydration`（各阶段页面年龄、分页次数、`complete` 完整性标记）；`top/rising/regions` 与 `*_available` 语义不变
 - 编排只做两次浏览器往返：`new_tab` → 轮询页面壳（`document.querySelector('main') || c-wiz`）→ 一次 `run_script` 跑完整流水线（脚本内部 45s 状态 deadline，外层 120s 超时）
-- 只有"页面壳/图表始终不出现"才关标签页换新标签页重试一次；表格缺失不算失败，用 `available` 表达
+- 页面壳或图表始终不出现时，新开标签页重试一次，保留上次尝试的页面。表格缺失用 `available` 表达。
 
 ### 6.2 超时与重试（实现值）
 
 | 阶段 | 动作 | 超时 | 失败处理 |
 |---|---|---|---|
 | 打开 | `new_tab` | 10s（`RESPONSE_TIMEOUT`） | 直接报错 |
-| 等壳 | 轮询 `run_script`（500ms 间隔，90 次） | 45s | 关标签页，换新标签页重试一次 |
+| 等壳 | 轮询 `run_script`（500ms 间隔，90 次） | 45s | 保留原页，新开标签页重试一次 |
 | 采集 | 一次 `run_script`（脚本内 45s 状态 deadline） | 120s | 脚本返回 `error`（壳/图表缺失）才重试一次；表格缺失不算失败 |
 
 要点：

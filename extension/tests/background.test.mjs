@@ -18,7 +18,7 @@ test('server-fired close_tab without a permit executes directly', async () => {
   const bg = await background({ autoTabs: [[10, 'cli']] });
   const replies = [];
   const socket = { readyState: 1, send: (s) => replies.push(JSON.parse(s)) };
-  // 无 _window_ids 的直发 close_tab（延迟关闭 / 容量逐出）：豁免准入直接执行
+  // 无 _window_ids 的直发 close_tab（容量逐出）：豁免准入直接执行
   await bg.handleMessage(socket, JSON.stringify({ id: 'd1', method: 'close_tab', params: { tab_id: 10 }, client_id: '' }));
   assert.equal(replies[0].success, true);
   assert.equal(replies[0].result.closed, true);

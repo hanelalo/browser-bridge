@@ -96,9 +96,6 @@ struct Hub {
     tasks: HashMap<String, Task>,
     order: VecDeque<String>,
     finished: VecDeque<String>,
-    /// 延迟关闭队列：(到期时刻, tab_id)。配方任务结束后由 server 在 10~20 秒后
-    /// 关闭其自动打开的标签页；在 tick 里触发，不走任务调度（不占窗口锁与并发名额）。
-    pending_closes: VecDeque<(Instant, i64)>,
     /// bridge 自建的标签页：tab_id -> (所属窗口, 最近一次被使用时刻)。
     /// 来源包括 new_tab / new_window 首个 tab / agent 默认窗口 / click --new-tab。
     tracked_tabs: HashMap<i64, (Option<i64>, Instant)>,
@@ -125,7 +122,6 @@ impl Hub {
             tasks: HashMap::new(),
             order: VecDeque::new(),
             finished: VecDeque::new(),
-            pending_closes: VecDeque::new(),
             tracked_tabs: HashMap::new(),
             tracked_windows: HashMap::new(),
             sequence: 0,
@@ -454,36 +450,6 @@ impl Hub {
             }
             return;
         }
-        // 延迟关闭调度：只登记定时器并立即应答，真正关闭在 tick 里触发。
-        // 不依赖扩展在线（离线时条目等到重连后再执行），也不绑定调用方连接的生命周期。
-        if method == "schedule_tab_close" {
-            let params = msg.params.clone().unwrap_or(Value::Null);
-            let Some(tab_id) = params["tab_id"].as_i64() else {
-                self.send(
-                    conn,
-                    WireMessage::err(&original, "tab_id (number) is required"),
-                );
-                return;
-            };
-            let delay_ms = params["delay_ms"]
-                .as_u64()
-                .unwrap_or(15_000)
-                .clamp(1_000, 120_000);
-            // 上限保护：异常调用方不能无限堆积待关闭条目
-            if self.pending_closes.len() >= 1024 {
-                self.pending_closes.pop_front();
-            }
-            self.pending_closes
-                .push_back((Instant::now() + Duration::from_millis(delay_ms), tab_id));
-            self.send(
-                conn,
-                WireMessage::ok(
-                    &original,
-                    json!({"scheduled":true,"tab_id":tab_id,"delay_ms":delay_ms}),
-                ),
-            );
-            return;
-        }
         let Some(ext) = self.extension else {
             self.send(conn, WireMessage::err(&original, "no extension connected"));
             return;
@@ -658,33 +624,33 @@ impl Hub {
         }
         if msg.method.as_deref() == Some("_window_removed") {
             if let Some(window) = msg.params.as_ref().and_then(|p| p["window_id"].as_i64()) {
-                // 完成解析到该窗口的在途执行：按请求解析出的 window_id 匹配，
-                // 跨窗口任务（如 close_auto_tabs）不再要求恰好只占这一个窗口。
+                // 关闭指令可能先触发窗口移除通知（包括关闭最后一个标签页）。
+                // 保留这些指令等待真实响应，避免将正常清理误报为窗口丢失。
                 let ids: Vec<_> = self
                     .executing
                     .iter()
                     .filter(|(_, (_, r))| {
                         r.msg.params.as_ref().and_then(|p| p["window_id"].as_i64()) == Some(window)
+                            && !matches!(
+                                r.msg.method.as_deref(),
+                                Some(
+                                    "close_window"
+                                        | "close_agent_window"
+                                        | "close_tab"
+                                        | "close_auto_tabs"
+                                )
+                            )
                     })
                     .map(|(id, _)| id.clone())
                     .collect();
                 for id in ids {
                     self.complete(&id, Err("target window was closed".into()));
                 }
-                // 关闭涉及该窗口的任务：在途指令若指向别的窗口则继续等它完成
+                // 取消该窗口的排队任务，close_task 会等待仍在执行的指令结束。
                 let keys: Vec<_> = self
                     .tasks
                     .iter()
-                    .filter(|(_, t)| {
-                        t.windows.contains(&window)
-                            && t.inflight
-                                .as_ref()
-                                .and_then(|id| self.executing.get(id))
-                                .is_none_or(|(_, r)| {
-                                    r.msg.params.as_ref().and_then(|p| p["window_id"].as_i64())
-                                        != Some(window)
-                                })
-                    })
+                    .filter(|(_, t)| t.windows.contains(&window))
                     .map(|(k, _)| k.clone())
                     .collect();
                 for key in keys {
@@ -952,7 +918,7 @@ impl Hub {
             }
         }
         // bridge 自建资源登记/回收：创建类指令成功后登记，关闭类指令成功后回收。
-        // 延迟关闭/逐出等 server 直发的 close 不经过这里（发射后不管）。
+        // 容量逐出时 server 直发的 close 不经过这里（发射后不管）。
         let method = request.msg.method.as_deref().unwrap_or("").to_string();
         if let Ok(value) = &result {
             match method.as_str() {
@@ -991,7 +957,9 @@ impl Hub {
                         self.tracked_tabs.remove(&t);
                     }
                 }
-                "close_window" if value["closed"].as_bool() == Some(true) => {
+                "close_window" | "close_agent_window"
+                    if value["closed"].as_bool() == Some(true) =>
+                {
                     if let Some(w) = value["window_id"].as_i64() {
                         self.remove_tracked_window(w);
                     }
@@ -1017,23 +985,6 @@ impl Hub {
     }
     fn tick(&mut self) {
         let now = Instant::now();
-        // 到期的延迟关闭：直接发给扩展执行。发射后不管——tab 已被手动关闭时
-        // 扩展会返回错误，响应 id 不匹配任何在途请求，complete() 会自然忽略。
-        if !self.pending_closes.is_empty() && self.sync_id.is_none() && self.extension.is_some() {
-            let mut due = VecDeque::new();
-            let mut rest = VecDeque::new();
-            while let Some(entry) = self.pending_closes.pop_front() {
-                if entry.0 <= now {
-                    due.push_back(entry);
-                } else {
-                    rest.push_back(entry);
-                }
-            }
-            self.pending_closes = rest;
-            for (_, tab_id) in due {
-                self.send_close_tab(tab_id);
-            }
-        }
         let ids: Vec<_> = self
             .resolutions
             .iter()
@@ -1239,7 +1190,7 @@ impl Hub {
         }
     }
 
-    /// 向扩展发射后不管地关闭一个标签页（延迟关闭与逐出共用）。
+    /// 逐出标签页时直接向扩展发送关闭指令，不等待响应。
     /// 扩展对直发的 close_tab 豁免 `_window_ids` 准入检查；标签页已不存在时
     /// 扩展返回错误，响应 id 不匹配任何在途请求，complete() 会自然忽略。
     /// tracked 记录在发射时同步回收：无论关闭成败，这条 tab 记录都不该继续
@@ -1325,7 +1276,7 @@ impl Hub {
     /// 扩展连接时上报现存 bridge 资源清单：server 重启后据此重建队列，
     /// 避免把已存在的 agent 窗口误判为用户窗口而拒绝服务。
     /// 全量对账：以上报为准替换本地图表，顺带清掉 server 侧已失效的
-    /// 窗口/标签页记录（离线期间被关闭、延迟关闭的 tab 等）。
+    /// 窗口/标签页记录（如离线期间被关闭的标签页）。
     fn reconcile_inventory(&mut self, params: &Value) {
         let now = Instant::now();
         let mut windows = HashMap::new();

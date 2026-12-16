@@ -4,7 +4,6 @@
 use serde_json::{json, Value};
 use std::time::Duration;
 
-use super::schedule_auto_close;
 use crate::transport::{urlencode, Bridge};
 
 const DEFAULT_DATE: &str = "today 1-m";
@@ -177,38 +176,20 @@ pub async fn oldgoogletrends(
         .filter(|v| v.is_number())
         .cloned()
         .ok_or("oldgoogletrends: new_tab 未返回 tab_id")?;
-    if let Err(error) = wait_explore_ready(bridge, &tab_id).await {
-        let _ = bridge
-            .request("ogt-close", "close_tab", json!({ "tab_id": tab_id }))
-            .await;
-        return Err(format!("oldgoogletrends: {error}"));
-    }
-    let result = run_collector(bridge, &tab_id, format!("({SCRIPT})()"))
+    wait_explore_ready(bridge, &tab_id)
         .await
-        .and_then(|data| {
-            if !data.get("trend").is_some_and(Value::is_array) {
-                return Err("页面未返回趋势序列".into());
-            }
-            Ok(data)
-        });
-    match result {
-        Ok(mut data) => {
-            // 配方自开标签页：成功结果返回后调度延迟关闭（失败路径已立即 close_tab）
-            schedule_auto_close(bridge, None, &tab_id).await;
-            data["tab_id"] = tab_id;
-            data["query"] = json!(query);
-            data["date"] = json!(date);
-            data["geo"] = json!(if geo.is_empty() { "Worldwide" } else { &geo });
-            Ok(data)
-        }
-        Err(error) => {
-            // 只清理本次失败创建的页；不自动重试限流/验证错误。
-            let _ = bridge
-                .request("ogt3", "close_tab", json!({ "tab_id": tab_id }))
-                .await;
-            Err(format!("oldgoogletrends: {error}"))
-        }
+        .map_err(|error| format!("oldgoogletrends: {error}"))?;
+    let mut data = run_collector(bridge, &tab_id, format!("({SCRIPT})()"))
+        .await
+        .map_err(|error| format!("oldgoogletrends: {error}"))?;
+    if !data.get("trend").is_some_and(Value::is_array) {
+        return Err("oldgoogletrends: 页面未返回趋势序列".into());
     }
+    data["tab_id"] = tab_id;
+    data["query"] = json!(query);
+    data["date"] = json!(date);
+    data["geo"] = json!(if geo.is_empty() { "Worldwide" } else { &geo });
+    Ok(data)
 }
 
 /// 经典版 Google Trends 关键词对比：多词共享 0-100 刻度的趋势序列（legacy 页面 DOM 表格）。
@@ -254,38 +235,21 @@ pub async fn oldgoogletrends_compare(
         .filter(|v| v.is_number())
         .cloned()
         .ok_or("oldgoogletrends_compare: new_tab 未返回 tab_id")?;
-    if let Err(error) = wait_explore_ready(bridge, &tab_id).await {
-        let _ = bridge
-            .request("ogtc-close", "close_tab", json!({ "tab_id": tab_id }))
-            .await;
-        return Err(format!("oldgoogletrends_compare: {error}"));
-    }
-    let terms_json = serde_json::to_string(&terms).unwrap_or_else(|_| "[]".into());
-    let result = run_collector(bridge, &tab_id, format!("({COMPARE_SCRIPT})({terms_json})"))
+    wait_explore_ready(bridge, &tab_id)
         .await
-        .and_then(|data| {
-            if !data.get("series").is_some_and(Value::is_array) {
-                return Err("页面未返回对比序列".into());
-            }
-            Ok(data)
-        });
-    match result {
-        Ok(mut data) => {
-            // 配方自开标签页：成功结果返回后调度延迟关闭（失败路径已立即 close_tab）
-            schedule_auto_close(bridge, None, &tab_id).await;
-            data["tab_id"] = tab_id;
-            data["terms"] = json!(terms);
-            data["date"] = json!(date);
-            data["geo"] = json!(if geo.is_empty() { "Worldwide" } else { &geo });
-            Ok(data)
-        }
-        Err(error) => {
-            let _ = bridge
-                .request("ogtc3", "close_tab", json!({ "tab_id": tab_id }))
-                .await;
-            Err(format!("oldgoogletrends_compare: {error}"))
-        }
+        .map_err(|error| format!("oldgoogletrends_compare: {error}"))?;
+    let terms_json = serde_json::to_string(&terms).unwrap_or_else(|_| "[]".into());
+    let mut data = run_collector(bridge, &tab_id, format!("({COMPARE_SCRIPT})({terms_json})"))
+        .await
+        .map_err(|error| format!("oldgoogletrends_compare: {error}"))?;
+    if !data.get("series").is_some_and(Value::is_array) {
+        return Err("oldgoogletrends_compare: 页面未返回对比序列".into());
     }
+    data["tab_id"] = tab_id;
+    data["terms"] = json!(terms);
+    data["date"] = json!(date);
+    data["geo"] = json!(if geo.is_empty() { "Worldwide" } else { &geo });
+    Ok(data)
 }
 
 #[cfg(test)]
