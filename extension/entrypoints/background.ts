@@ -1055,6 +1055,19 @@ async function ensureAgentWindowOnce(clientId: string): Promise<number> {
       agentWindows.delete(clientId);
     }
   }
+  // 用户此刻正在用 Chrome 时（存在聚焦中的非 bridge 窗口），新建窗口即使
+  // focused:false 也会被 macOS orderFront 顶到窗口栈最上层，盖住用户正在看的
+  // 页面（焦点不丢但视觉被打断）。创建后把用户窗口拉回栈顶，bridge 窗口留在
+  // 用户窗口后面。Chrome 整体在后台时新窗口本来就不可见，无需处理。
+  let prevFocusedId: number | undefined;
+  try {
+    const lastFocused = await chrome.windows.getLastFocused();
+    if (lastFocused.focused === true && lastFocused.id != null && !bridgeWindows.has(lastFocused.id)) {
+      prevFocusedId = lastFocused.id;
+    }
+  } catch {
+    // ignore
+  }
   // macOS 上 focused:false 创建仍会把 Chrome 应用激活到最前（Chromium 老 bug，
   // crbug 122541）：先以 minimized 创建避开焦点窃取，再立刻恢复 normal 但不聚焦。
   const win = await chrome.windows.create({
@@ -1072,6 +1085,13 @@ async function ensureAgentWindowOnce(clientId: string): Promise<number> {
   trackBridgeWindow(win.id);
   agentWindows.set(clientId, win.id);
   void saveAgentWindows();
+  if (prevFocusedId != null) {
+    try {
+      await chrome.windows.update(prevFocusedId, { focused: true });
+    } catch {
+      // 用户窗口可能已关闭，忽略
+    }
+  }
   return win.id;
 }
 
@@ -1720,11 +1740,30 @@ async function closeAgentWindow(
 async function newTab(params: Record<string, unknown>, clientId: string): Promise<unknown> {
   const url = typeof params.url === 'string' && params.url ? params.url : undefined;
   const targetWindow = requestedWindowId(params);
+  // macOS 上 active:true 的新标签页会把所在窗口顶到最前并拿走 key focus
+  // （Chrome 是活跃应用时实测如此）。先记录用户正在聚焦的窗口，开完页立刻
+  // 拉回栈顶，bridge 窗口留在用户窗口后面。用户正在看 bridge 窗口时不回拉。
+  let prevFocusedId: number | undefined;
+  try {
+    const lastFocused = await chrome.windows.getLastFocused();
+    if (lastFocused.focused === true && lastFocused.id != null && !bridgeWindows.has(lastFocused.id)) {
+      prevFocusedId = lastFocused.id;
+    }
+  } catch {
+    // ignore
+  }
   const tab = await chrome.tabs.create({
     windowId: targetWindow ?? (await ensureAgentWindow(clientId)),
     url,
     active: true,
   });
+  if (prevFocusedId != null) {
+    try {
+      await chrome.windows.update(prevFocusedId, { focused: true });
+    } catch {
+      // 用户窗口可能已关闭，忽略
+    }
+  }
   if (tab.id != null) {
     autoTabs.set(tab.id, clientId);
     void saveAutoTabs();
