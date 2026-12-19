@@ -213,9 +213,17 @@ async function restoreState(): Promise<void> {
       newTabClickCaptures.delete(tab.openerTabId as number);
       void saveAutoTabs();
     }
+    if (ws && tab.id != null && tab.windowId != null && bridgeWindows.has(tab.windowId)) {
+      send(ws, { method: '_tab_created', params: { tab_id: tab.id, window_id: tab.windowId } });
+    }
   });
-  chrome.tabs.onRemoved.addListener((id) => {
-    if (autoTabs.delete(id)) void saveAutoTabs();
+  chrome.tabs.onRemoved.addListener((id, removeInfo) => {
+    const wasAuto = autoTabs.delete(id);
+    if (wasAuto) void saveAutoTabs();
+    const inBridge = removeInfo?.windowId != null && bridgeWindows.has(removeInfo.windowId);
+    if (ws && (wasAuto || inBridge)) {
+      send(ws, { method: '_tab_removed', params: { tab_id: id, window_id: removeInfo?.windowId ?? null } });
+    }
   });
   chrome.windows.onRemoved.addListener((windowId) => {
     if (ws) send(ws, { method: '_window_removed', params: { window_id: windowId } });
@@ -501,6 +509,28 @@ async function resolveTarget(
     // 任务窗口作用域保持一致（空窗口集会触发 server 的 scope mismatch 拒绝）。
     'net_monitor'];
   if (!pageMethods.includes(method)) throw new Error(`unknown method: ${method}`);
+  if (method === 'new_tab') {
+    const targetWindow = requestedWindowId(params);
+    if (targetWindow != null) {
+      await chrome.windows.get(targetWindow);
+      params.window_id = targetWindow;
+      delete params.tab_id;
+      return { window_ids: [targetWindow], params };
+    }
+    if (params.tab_id != null) {
+      const tab = await chrome.tabs.get(params.tab_id as number);
+      params.window_id = tab.windowId;
+      delete params.tab_id;
+      return { window_ids: [tab.windowId], params };
+    }
+    const known = agentWindows.get(clientId);
+    const existing = known == null ? null : await chrome.windows.get(known).catch(() => null);
+    if (!existing) return { window_ids: [], params, needs_default_window: true };
+    const wid = existing.id ?? known!;
+    params.window_id = wid;
+    delete params.tab_id;
+    return { window_ids: [wid], params };
+  }
   // Target discovery must stay read-only. Ask the server to schedule default
   // window creation under its global limit, then resolve again.
   // 所有连接（含 CLI）缺省都走自己的 bridge 专用窗口：不指定 tab/window 且
@@ -531,7 +561,7 @@ async function validateExecutionScope(method: string, params: Record<string, unk
   if (params.window_id == null && method === 'close_agent_window') return;
   const windowId = requestedWindowId(params);
   if (windowId == null || !windows.includes(windowId)) throw new Error('target window does not match execution permit');
-  if (params.tab_id != null) {
+  if (method !== 'new_tab' && params.tab_id != null) {
     const tab = await chrome.tabs.get(params.tab_id as number);
     if (tab.windowId !== windowId) throw new Error('target tab moved to another window; resolve again');
   }
@@ -1018,19 +1048,32 @@ async function netMonitor(params: Record<string, unknown>, clientId = ''): Promi
  *  自建窗口/标签页队列，避免把已有 bridge 窗口误判为用户窗口而拒绝服务。 */
 async function pushBridgeInventory(socket: WebSocket): Promise<void> {
   await stateReady;
-  const windows = Array.from(bridgeWindows);
-  const tabs = (
-    await Promise.all(
-      Array.from(autoTabs.keys()).map(async (id) => {
-        const tab = await chrome.tabs.get(id).catch(() => null);
-        return tab ? { tab_id: id, window_id: tab.windowId ?? null } : null;
-      }),
-    )
-  ).filter((t): t is { tab_id: number; window_id: number | null } => t !== null);
+  const survivingWindows: number[] = [];
+  let windowsChanged = false;
+  for (const wid of Array.from(bridgeWindows)) {
+    try {
+      await chrome.windows.get(wid);
+      survivingWindows.push(wid);
+    } catch {
+      bridgeWindows.delete(wid);
+      windowsChanged = true;
+    }
+  }
+  if (windowsChanged) void saveBridgeWindows();
+  const tabMap = new Map<number, number | null>();
+  await Promise.all(
+    survivingWindows.map(async (wid) => {
+      const winTabs = await chrome.tabs.query({ windowId: wid }).catch(() => []);
+      for (const tab of winTabs) {
+        if (tab.id != null) tabMap.set(tab.id, tab.windowId ?? wid);
+      }
+    }),
+  );
+  const tabs = Array.from(tabMap, ([tab_id, window_id]) => ({ tab_id, window_id }));
   send(socket, {
     id: `inventory-${Date.now()}`,
     method: '_bridge_inventory',
-    params: { windows, tabs },
+    params: { windows: survivingWindows, tabs },
   });
 }
 

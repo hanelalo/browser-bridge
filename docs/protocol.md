@@ -57,12 +57,13 @@ result：`{ window_id, running[], pending[] }`。`running` 是已经占用该窗
 server 为 bridge 自建的窗口和标签页维护资源队列（只统计经由 bridge 创建的资源，不含用户自己的窗口）：
 
 - **窗口队列**：容量 5，记录 `window_id` 与最近一次使用时间（任何指令解析命中该窗口即刷新）。来源包括 agent/CLI 专用窗口、`new_window`。
-- **标签页队列**：容量 20，记录 `tab_id`、所属 `window_id` 与最近一次使用时间。来源包括 `new_tab`、`new_window` 的首个标签页、默认窗口引导的初始标签页、`click --new-tab`。
-- **逐出**：`new_tab` / `new_window` / `click --new-tab`（以及默认窗口引导）放行前检查容量——tab 队列满 20 时先关闭最旧的 5 个标签页；窗口队列满 5 时（新建窗口场景）先关闭最旧的 3 个窗口。逐出是发射后不管的直发 `close_tab` / `close_window`，不占用任务调度额度；严格按最旧逐出，不做"在用保护"，正被任务使用的资源被逐出时该任务会收到失败。server 发送逐出指令时同步移除对应记录。
+- **标签页队列**：容量 20，记录 `tab_id`、所属 `window_id` 与最近一次使用时间。来源包括 `new_tab`、`new_window` 的首个标签页、默认窗口引导的初始标签页、`click --new-tab`、`click_at --new-tab` 以及 bridge 窗口内新建的标签页。
+- **逐出**：`new_tab` / `new_window` / `click --new-tab` / `click_at --new-tab`（以及默认窗口引导）放行前检查容量——有效占用计入在途创建请求，并剔除已在逐出中的条目。标签页预计超过 20 时逐出最旧的 `max(5, effective + incoming - 20)` 个标签页；窗口预计超过 5 时（新建窗口场景）逐出最旧的 `max(3, effective + incoming - 5)` 个窗口。逐出使用直发 `close_tab` / `close_window`，不占用任务调度额度，严格按最旧逐出（不做"在用保护"，正被任务使用的资源被逐出时该任务会收到失败）。server 在**收到扩展关闭成功或目标已不存在错误后**才移出资源记录；其他瞬态失败保留记录并打告警日志，待下次创建或对账重试。在途逐出超过 15 秒未回包时释放 pending 标记，同样保留记录供重试。
+- **`new_tab` 解析**：`new_tab` 的目标解析与执行校验只绑定 `window_id`，不绑定窗口内现存的 `tab_id`，避免与并发逐出旧标签页发生竞态。
 - **配方结束与重试**：无论采集成功、失败还是换页重试，配方都保留已打开的标签页。释放任务租约不影响资源登记。已登记的标签页和窗口仍受容量限制，也可由调用方显式关闭。
-- **级联**：标签页被关闭后其所在窗口可能随之关闭（Chrome 行为）。扩展通过 `_window_removed` 通知 server，server 把该窗口连同其标签页记录一并移除。
+- **级联与实时同步**：标签页被关闭后其所在窗口可能随之关闭（Chrome 行为）。扩展通过 `_window_removed` 通知 server，server 把该窗口连同其标签页记录一并移除；对 bridge 窗口内的标签页创建/移除，扩展实时发送内部通知 `_tab_created`（`{ tab_id, window_id }`）与 `_tab_removed`（`{ tab_id, window_id }`），server 据此同步账本，且 `_tab_created` 导致超出上限时立即补触发逐出。客户端不能调用这些内部方法。
 - **隔离强制**：除 `new_window`、`close_auto_tabs`、`close_agent_window` 外，任何指令解析命中的窗口都必须是 bridge 自建窗口，否则报错 `bridge may only operate on windows it created...`。这意味着 bridge 不能读写或关闭用户自己的窗口与标签页；指定 `tab_id` 时其所在窗口也必须是 bridge 自建的。
-- **对账**：扩展连接建立后发送内部消息 `_bridge_inventory`（`{ windows: [...], tabs: [{ tab_id, window_id }] }`），server 据此**全量重建**资源队列（server 重启后队列不丢对已有 bridge 窗口的识别；同时清掉 server 侧已失效的窗口/标签页记录，如离线期间被关闭的资源）。客户端不能调用该内部方法。
+- **对账**：扩展连接建立后发送内部消息 `_bridge_inventory`（`{ windows: [...], tabs: [{ tab_id, window_id }] }`），上报所有存活 bridge 窗口内的**全部真实标签页**（不限于 `autoTabs`）。server 据此**全量重建**资源队列（保留存活条目的最近使用时间，清掉已失效记录）；若重建后数量已超上限，立即补触发逐出。客户端不能调用该内部方法。
 
 `new_tab` 与 `click --new-tab` 的响应带 `window_id`（新标签页所在窗口），供 server 记账。
 

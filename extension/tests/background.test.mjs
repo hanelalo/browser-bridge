@@ -201,3 +201,48 @@ test('fresh entries and admission are untouched by the expiry sweep', async () =
   await bg.handleMessage(socket, command);
   assert.equal(bg.executions.has('op'), false, 'completed dispatch leaves no record behind');
 });
+
+test('new_tab target resolution binds only window_id and survives closing old tabs', async () => {
+  const bg = await background({ agentWindows: [['mcp-a', 5]] });
+  const scope = await bg.resolveTarget('new_tab', {}, 'mcp-a');
+  assert.deepEqual(Array.from(scope.window_ids), [5]);
+  assert.equal(scope.params.window_id, 5);
+  assert.equal(scope.params.tab_id, undefined);
+  bg.tabs.delete(10);
+  await bg.validateExecutionScope('new_tab', scope.params, scope.window_ids);
+});
+
+test('pushBridgeInventory reports all tabs in bridge windows including initial tabs', async () => {
+  const bg = await background({ bridgeWindows: [5] });
+  // tab 10 is initial tab (not in autoTabs), tab 101 added directly inside bridge window 5; tab 20 is in user window 9
+  bg.tabs.set(101, { id: 101, windowId: 5, active: false });
+  const sent = [];
+  await bg.pushBridgeInventory({ readyState: 1, send: (s) => sent.push(JSON.parse(s)) });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].method, '_bridge_inventory');
+  assert.deepEqual(sent[0].params.windows, [5]);
+  const tabIds = sent[0].params.tabs.map((t) => t.tab_id).sort((a, b) => a - b);
+  assert.deepEqual(tabIds, [10, 101]);
+});
+
+test('tabs created or removed in bridge windows notify server', async () => {
+  const bg = await background({ bridgeWindows: [5], autoTabs: [[30, 'mcp-a']] });
+  const sent = [];
+  bg.setSocket({ readyState: 1, send: (s) => sent.push(JSON.parse(s)) });
+
+  // User window tab creation/removal is ignored
+  bg.events.created({ id: 201, windowId: 9 });
+  bg.events.tabRemoved(201, { windowId: 9 });
+  assert.equal(sent.length, 0);
+
+  // Bridge window tab creation/removal notifies server
+  bg.events.created({ id: 105, windowId: 5 });
+  bg.events.tabRemoved(105, { windowId: 5 });
+  // Tracked auto tab removed even if windowId is absent
+  bg.events.tabRemoved(30);
+
+  assert.equal(sent.length, 3);
+  assert.deepEqual(sent[0], { method: '_tab_created', params: { tab_id: 105, window_id: 5 } });
+  assert.deepEqual(sent[1], { method: '_tab_removed', params: { tab_id: 105, window_id: 5 } });
+  assert.deepEqual(sent[2], { method: '_tab_removed', params: { tab_id: 30, window_id: null } });
+});

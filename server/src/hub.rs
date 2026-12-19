@@ -20,6 +20,9 @@ const TAB_EVICT_COUNT: usize = 5;
 /// bridge 自建窗口的容量上限；打满时新建窗口前逐出最旧的 3 个
 const MAX_TRACKED_WINDOWS: usize = 5;
 const WINDOW_EVICT_COUNT: usize = 3;
+/// 逐出指令等待扩展确认的超时时间；超时后释放 pending 标记但保留 tracked 记录，
+/// 下次创建/对账时可重试逐出，避免静默脱管。
+const EVICT_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) enum HubMsg {
     Register {
@@ -102,6 +105,10 @@ struct Hub {
     /// bridge 自建的窗口：window_id -> 最近一次被使用时刻。同时是
     /// "bridge 只能操作自建窗口"强制拦截的判定依据。
     tracked_windows: HashMap<i64, Instant>,
+    /// 在途逐出关闭请求：wire_id -> (tab_id, 发射时刻)。收到扩展确认或缺失错误后才移出 tracked_tabs。
+    pending_evict_tabs: HashMap<String, (i64, Instant)>,
+    /// 在途逐出关闭窗口请求：wire_id -> (window_id, 发射时刻)。收到扩展确认或缺失错误后才移出 tracked_windows。
+    pending_evict_windows: HashMap<String, (i64, Instant)>,
     sequence: u64,
     epoch: u128,
     /// 进程启动时刻，用于给日志打相对时间戳（风暴持续时间一目了然）。
@@ -124,6 +131,8 @@ impl Hub {
             finished: VecDeque::new(),
             tracked_tabs: HashMap::new(),
             tracked_windows: HashMap::new(),
+            pending_evict_tabs: HashMap::new(),
+            pending_evict_windows: HashMap::new(),
             sequence: 0,
             epoch: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -268,6 +277,8 @@ impl Hub {
         if is_extension {
             self.extension = None;
             self.sync_id = None;
+            self.pending_evict_tabs.clear();
+            self.pending_evict_windows.clear();
             let requests = std::mem::take(&mut self.resolutions)
                 .into_values()
                 .chain(std::mem::take(&mut self.inventory).into_values());
@@ -564,11 +575,11 @@ impl Hub {
             }
         }
         // 资源容量管理：新开 tab / 窗口前先看 bridge 的 tab/window 队列是否打满，
-        // 打满则先逐出最旧的若干条目（关闭指令发射后不管，不阻塞本次创建）。
+        // 打满则先逐出最旧的若干条目（异步确认关闭，不阻塞本次创建）。
         let creates_window = method == "new_window";
         if creates_window
             || method == "new_tab"
-            || (method == "click"
+            || (matches!(method.as_str(), "click" | "click_at")
                 && request
                     .msg
                     .params
@@ -659,6 +670,26 @@ impl Hub {
                 // 级联清理：窗口没了，bridge 记录里的窗口与其标签页一并移除
                 //（覆盖逐出连带的窗口自关、用户手动关闭 bridge 窗口等场景）
                 self.remove_tracked_window(window);
+            }
+            return;
+        }
+        if msg.method.as_deref() == Some("_tab_created") {
+            if let (Some(tab_id), Some(window_id)) = (
+                msg.params.as_ref().and_then(|p| p["tab_id"].as_i64()),
+                msg.params.as_ref().and_then(|p| p["window_id"].as_i64()),
+            ) {
+                if self.tracked_windows.contains_key(&window_id) {
+                    self.tracked_tabs
+                        .entry(tab_id)
+                        .or_insert((Some(window_id), Instant::now()));
+                    self.evict_tabs_if_needed(0);
+                }
+            }
+            return;
+        }
+        if msg.method.as_deref() == Some("_tab_removed") {
+            if let Some(tab_id) = msg.params.as_ref().and_then(|p| p["tab_id"].as_i64()) {
+                self.tracked_tabs.remove(&tab_id);
             }
             return;
         }
@@ -767,9 +798,11 @@ impl Hub {
                 return;
             }
             request.bootstrap = result["needs_default_window"] == true;
-            // 默认窗口引导即将新建 window+tab：放行前先做容量逐出
+            // 默认窗口引导即将新建 window+tab（若原请求自身也建 tab 则一并计入）：放行前先做容量逐出
             if request.bootstrap {
-                self.evict_before_create(true);
+                self.evict_windows_if_needed(1);
+                let extra_tab = usize::from(Self::request_creates_tab_itself(&request));
+                self.evict_tabs_if_needed(1 + extra_tab);
             }
             let method = request.msg.method.as_deref().unwrap_or("");
             if windows.is_empty()
@@ -873,6 +906,40 @@ impl Hub {
             task.queue.push_back(request);
             return;
         }
+        if let Some((tab_id, _)) = self.pending_evict_tabs.remove(id) {
+            match wire_result(&msg) {
+                Ok(_) => {
+                    self.tracked_tabs.remove(&tab_id);
+                }
+                Err(err) if is_missing_tab_error(&err) => {
+                    self.tracked_tabs.remove(&tab_id);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[hub {:>8.1}s] evict close_tab failed (tab_id={tab_id}): {err}; retaining in tracked_tabs for retry",
+                        self.boot.elapsed().as_secs_f64()
+                    );
+                }
+            }
+            return;
+        }
+        if let Some((window_id, _)) = self.pending_evict_windows.remove(id) {
+            match wire_result(&msg) {
+                Ok(_) => {
+                    self.remove_tracked_window(window_id);
+                }
+                Err(err) if is_missing_window_error(&err) => {
+                    self.remove_tracked_window(window_id);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[hub {:>8.1}s] evict close_window failed (window_id={window_id}): {err}; retaining in tracked_windows for retry",
+                        self.boot.elapsed().as_secs_f64()
+                    );
+                }
+            }
+            return;
+        }
         self.complete(id, wire_result(&msg));
     }
     fn complete(&mut self, wire: &str, result: Result<Value, String>) {
@@ -898,6 +965,9 @@ impl Hub {
                     }
                     request.bootstrap = false;
                     request.wire = self.id("request");
+                    if Self::request_creates_tab_itself(&request) {
+                        self.evict_tabs_if_needed(1);
+                    }
                     self.resolve(request);
                 }
                 Err(error) => self.reply(&mut request, Err(error)),
@@ -918,7 +988,7 @@ impl Hub {
             }
         }
         // bridge 自建资源登记/回收：创建类指令成功后登记，关闭类指令成功后回收。
-        // 容量逐出时 server 直发的 close 不经过这里（发射后不管）。
+        // 容量逐出时 server 直发的 close 在 browser() 中单独确认回包。
         let method = request.msg.method.as_deref().unwrap_or("").to_string();
         if let Ok(value) = &result {
             match method.as_str() {
@@ -1066,6 +1136,32 @@ impl Hub {
                 self.close_task(&key, "task lease expired");
             }
         }
+        let timed_out_tabs: Vec<_> = self
+            .pending_evict_tabs
+            .iter()
+            .filter(|(_, (_, sent_at))| now.duration_since(*sent_at) >= EVICT_TIMEOUT)
+            .map(|(wire, (tab_id, _))| (wire.clone(), *tab_id))
+            .collect();
+        for (wire, tab_id) in timed_out_tabs {
+            self.pending_evict_tabs.remove(&wire);
+            eprintln!(
+                "[hub {:>8.1}s] eviction close_tab timed out (tab_id={tab_id}); retaining in tracked_tabs for retry",
+                self.boot.elapsed().as_secs_f64()
+            );
+        }
+        let timed_out_windows: Vec<_> = self
+            .pending_evict_windows
+            .iter()
+            .filter(|(_, (_, sent_at))| now.duration_since(*sent_at) >= EVICT_TIMEOUT)
+            .map(|(wire, (window_id, _))| (wire.clone(), *window_id))
+            .collect();
+        for (wire, window_id) in timed_out_windows {
+            self.pending_evict_windows.remove(&wire);
+            eprintln!(
+                "[hub {:>8.1}s] eviction close_window timed out (window_id={window_id}); retaining in tracked_windows for retry",
+                self.boot.elapsed().as_secs_f64()
+            );
+        }
         self.schedule();
     }
     /// Read-only snapshot for the extension side panel. Does not admit work.
@@ -1190,17 +1286,16 @@ impl Hub {
         }
     }
 
-    /// 逐出标签页时直接向扩展发送关闭指令，不等待响应。
-    /// 扩展对直发的 close_tab 豁免 `_window_ids` 准入检查；标签页已不存在时
-    /// 扩展返回错误，响应 id 不匹配任何在途请求，complete() 会自然忽略。
-    /// tracked 记录在发射时同步回收：无论关闭成败，这条 tab 记录都不该继续
-    /// 占容量（已不存在则本就无效，重连对账会兜底纠偏）。
+    /// 逐出标签页时直接向扩展发送关闭指令，并登记 pending_evict_tabs 等待确认。
+    /// 扩展对直发的 close_tab 豁免 `_window_ids` 准入检查；仅在收到成功响应或
+    /// "标签页不存在"错误时才移出 tracked_tabs，瞬态失败保留记录供后续重试。
     fn send_close_tab(&mut self, tab_id: i64) {
-        self.tracked_tabs.remove(&tab_id);
         let Some(ext) = self.extension else {
             return;
         };
         let wire = self.id("close");
+        self.pending_evict_tabs
+            .insert(wire.clone(), (tab_id, Instant::now()));
         self.send(
             ext,
             WireMessage {
@@ -1212,14 +1307,15 @@ impl Hub {
         );
     }
 
-    /// 向扩展发射后不管地关闭一个窗口（窗口逐出用）。窗口记录与其标签页
-    /// 记录在发射时同步回收，理由同 send_close_tab。
+    /// 向扩展发送窗口逐出关闭指令，并登记 pending_evict_windows 等待确认。
+    /// 确认关闭（或窗口已不存在）后才级联移除窗口及其标签页记录。
     fn send_close_window(&mut self, window_id: i64) {
-        self.remove_tracked_window(window_id);
         let Some(ext) = self.extension else {
             return;
         };
         let wire = self.id("close");
+        self.pending_evict_windows
+            .insert(wire.clone(), (window_id, Instant::now()));
         self.send(
             ext,
             WireMessage {
@@ -1238,73 +1334,182 @@ impl Hub {
         self.tracked_tabs.retain(|_, (w, _)| *w != Some(window_id));
     }
 
-    /// tab 队列打满时，逐出最近使用时间最旧的 TAB_EVICT_COUNT 个。
-    /// 严格按最旧逐出，不做"在用保护"；正在使用被逐出 tab 的任务会收到失败。
-    fn evict_tabs_if_full(&mut self) {
-        if self.tracked_tabs.len() < MAX_TRACKED_TABS {
-            return;
-        }
-        let mut oldest: Vec<(Instant, i64)> = self
+    fn request_creates_tab_itself(req: &Request) -> bool {
+        matches!(req.msg.method.as_deref(), Some("new_tab" | "new_window"))
+            || (matches!(req.msg.method.as_deref(), Some("click" | "click_at"))
+                && req
+                    .msg
+                    .params
+                    .as_ref()
+                    .is_some_and(|p| p["new_tab"].as_bool() == Some(true)))
+    }
+
+    fn inflight_tab_creates(&self) -> usize {
+        self.resolutions
+            .values()
+            .chain(self.tasks.values().flat_map(|t| t.queue.iter()))
+            .chain(self.executing.values().map(|(_, r)| r))
+            .map(|r| usize::from(r.bootstrap) + usize::from(Self::request_creates_tab_itself(r)))
+            .sum()
+    }
+
+    fn inflight_window_creates(&self) -> usize {
+        self.resolutions
+            .values()
+            .chain(self.tasks.values().flat_map(|t| t.queue.iter()))
+            .chain(self.executing.values().map(|(_, r)| r))
+            .filter(|r| r.bootstrap || r.msg.method.as_deref() == Some("new_window"))
+            .count()
+    }
+
+    /// tab 队列超限时，逐出最近使用时间最旧的若干个（至少 TAB_EVICT_COUNT，
+    /// 若计入在途创建与本次 incoming 后仍超过上限则按实际超出量逐出）。
+    /// 跳过已在 pending_evict_tabs / pending_evict_windows 中的条目，避免重复下发或双重扣减。
+    fn evict_tabs_if_needed(&mut self, incoming: usize) {
+        let evicting_tabs: HashSet<i64> = self
+            .pending_evict_tabs
+            .values()
+            .map(|(tab_id, _)| *tab_id)
+            .collect();
+        let evicting_windows: HashSet<i64> = self
+            .pending_evict_windows
+            .values()
+            .map(|(window_id, _)| *window_id)
+            .collect();
+        let mut candidates: Vec<(Instant, i64)> = self
             .tracked_tabs
             .iter()
+            .filter(|(tab_id, (window_id, _))| {
+                !evicting_tabs.contains(tab_id)
+                    && !window_id.is_some_and(|wid| evicting_windows.contains(&wid))
+            })
             .map(|(tab_id, (_, last_used))| (*last_used, *tab_id))
             .collect();
-        oldest.sort_by_key(|(last_used, _)| *last_used);
-        oldest.truncate(TAB_EVICT_COUNT);
-        for (_, tab_id) in oldest {
+        let inflight = self.inflight_tab_creates();
+        let effective = candidates.len() + inflight;
+        if effective + incoming <= MAX_TRACKED_TABS {
+            return;
+        }
+        let over = (effective + incoming).saturating_sub(MAX_TRACKED_TABS);
+        let count = TAB_EVICT_COUNT.max(over);
+        candidates.sort_by_key(|(last_used, tab_id)| (*last_used, *tab_id));
+        candidates.truncate(count);
+        let victims: Vec<i64> = candidates.into_iter().map(|(_, tab_id)| tab_id).collect();
+        if victims.is_empty() {
+            return;
+        }
+        eprintln!(
+            "[hub {:>8.1}s] evicting {} tab(s): {:?} (tracked={}, pending_evict={}, inflight={}, incoming={})",
+            self.boot.elapsed().as_secs_f64(),
+            victims.len(),
+            victims,
+            self.tracked_tabs.len(),
+            self.pending_evict_tabs.len(),
+            inflight,
+            incoming,
+        );
+        for tab_id in victims {
             self.send_close_tab(tab_id);
         }
     }
 
-    /// 窗口队列打满时，逐出最近使用时间最旧的 WINDOW_EVICT_COUNT 个。
-    fn evict_windows_if_full(&mut self) {
-        if self.tracked_windows.len() < MAX_TRACKED_WINDOWS {
-            return;
-        }
-        let mut oldest: Vec<(Instant, i64)> = self
+    /// 窗口队列超限时，逐出最近使用时间最旧的若干个（至少 WINDOW_EVICT_COUNT，
+    /// 超出更多时按实际超出量逐出）。
+    fn evict_windows_if_needed(&mut self, incoming: usize) {
+        let evicting: HashSet<i64> = self
+            .pending_evict_windows
+            .values()
+            .map(|(window_id, _)| *window_id)
+            .collect();
+        let mut candidates: Vec<(Instant, i64)> = self
             .tracked_windows
             .iter()
+            .filter(|(window_id, _)| !evicting.contains(window_id))
             .map(|(window_id, last_used)| (*last_used, *window_id))
             .collect();
-        oldest.sort_by_key(|(last_used, _)| *last_used);
-        oldest.truncate(WINDOW_EVICT_COUNT);
-        for (_, window_id) in oldest {
+        let inflight = self.inflight_window_creates();
+        let effective = candidates.len() + inflight;
+        if effective + incoming <= MAX_TRACKED_WINDOWS {
+            return;
+        }
+        let over = (effective + incoming).saturating_sub(MAX_TRACKED_WINDOWS);
+        let count = WINDOW_EVICT_COUNT.max(over);
+        candidates.sort_by_key(|(last_used, window_id)| (*last_used, *window_id));
+        candidates.truncate(count);
+        let victims: Vec<i64> = candidates
+            .into_iter()
+            .map(|(_, window_id)| window_id)
+            .collect();
+        if victims.is_empty() {
+            return;
+        }
+        eprintln!(
+            "[hub {:>8.1}s] evicting {} window(s): {:?} (tracked={}, pending_evict={}, inflight={}, incoming={})",
+            self.boot.elapsed().as_secs_f64(),
+            victims.len(),
+            victims,
+            self.tracked_windows.len(),
+            self.pending_evict_windows.len(),
+            inflight,
+            incoming,
+        );
+        for window_id in victims {
             self.send_close_window(window_id);
         }
     }
 
     /// 扩展连接时上报现存 bridge 资源清单：server 重启后据此重建队列，
     /// 避免把已存在的 agent 窗口误判为用户窗口而拒绝服务。
-    /// 全量对账：以上报为准替换本地图表，顺带清掉 server 侧已失效的
-    /// 窗口/标签页记录（如离线期间被关闭的标签页）。
+    /// 全量对账：以上报为准替换本地图表，保留存活条目的最近使用时间，
+    /// 清掉已失效记录；若重建后已超上限则立即补触发逐出。
     fn reconcile_inventory(&mut self, params: &Value) {
         let now = Instant::now();
+        self.pending_evict_tabs.clear();
+        self.pending_evict_windows.clear();
         let mut windows = HashMap::new();
         if let Some(list) = params["windows"].as_array() {
             for window_id in list.iter().filter_map(Value::as_i64) {
-                windows.insert(window_id, now);
+                let last_used = self.tracked_windows.get(&window_id).copied().unwrap_or(now);
+                windows.insert(window_id, last_used);
             }
         }
         let mut tabs = HashMap::new();
         if let Some(list) = params["tabs"].as_array() {
             for tab in list {
                 if let Some(tab_id) = tab["tab_id"].as_i64() {
-                    tabs.insert(tab_id, (tab["window_id"].as_i64(), now));
+                    let last_used = self
+                        .tracked_tabs
+                        .get(&tab_id)
+                        .map(|(_, ts)| *ts)
+                        .unwrap_or(now);
+                    tabs.insert(tab_id, (tab["window_id"].as_i64(), last_used));
                 }
             }
         }
         self.tracked_windows = windows;
         self.tracked_tabs = tabs;
+        self.evict_windows_if_needed(0);
+        self.evict_tabs_if_needed(0);
     }
 
-    /// 创建入口（new_tab / new_window / click --new-tab / 默认窗口引导）在放行前
-    /// 检查容量并逐出。逐出的关闭指令发射后不管，不阻塞本次创建。
+    /// 创建入口（new_tab / new_window / click --new-tab / click_at --new-tab）在放行前
+    /// 检查容量并逐出。先逐出窗口，再逐出标签页，避免为即将被关窗口里的 tab 重复发关闭。
     fn evict_before_create(&mut self, creates_window: bool) {
-        self.evict_tabs_if_full();
         if creates_window {
-            self.evict_windows_if_full();
+            self.evict_windows_if_needed(1);
         }
+        self.evict_tabs_if_needed(1);
     }
+}
+
+fn is_missing_tab_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("no tab") || lower.contains("not found")
+}
+
+fn is_missing_window_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("no window") || lower.contains("not found")
 }
 
 fn step_view(request: &Request) -> Value {
