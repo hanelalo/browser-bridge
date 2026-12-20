@@ -15,7 +15,7 @@ const LEASE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// 扩展侧对执行条目有等长寿命上限，两侧语义一致。
 const ORPHAN_LEASE: Duration = Duration::from_secs(660);
 /// bridge 自建 tab 的容量上限；打满时新开 tab/窗口前逐出最旧的 5 个
-const MAX_TRACKED_TABS: usize = 20;
+const MAX_TRACKED_TABS: usize = 10;
 const TAB_EVICT_COUNT: usize = 5;
 /// bridge 自建窗口的容量上限；打满时新建窗口前逐出最旧的 3 个
 const MAX_TRACKED_WINDOWS: usize = 5;

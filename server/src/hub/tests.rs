@@ -568,7 +568,7 @@ fn window_task_snapshot_splits_running_and_pending_for_one_window() {
 #[test]
 fn agent_tab_cleanup_frees_only_closed_slots_before_admission() {
     let mut f = Fixture::new();
-    let tabs: Vec<_> = (70..90)
+    let tabs: Vec<_> = (70..80)
         .map(|id| json!({"tab_id":id,"window_id":7}))
         .collect();
     f.hub
@@ -582,10 +582,10 @@ fn agent_tab_cleanup_frees_only_closed_slots_before_admission() {
         ]}}),
     );
     let cleanup = recv(&mut f.browser);
-    assert_eq!(f.hub.tracked_tabs.len(), 20);
+    assert_eq!(f.hub.tracked_tabs.len(), 10);
     f.respond(&cleanup, json!({"closed":[70,71]}));
     assert!(recv(&mut f.a).success.unwrap());
-    assert_eq!(f.hub.tracked_tabs.len(), 18);
+    assert_eq!(f.hub.tracked_tabs.len(), 8);
     assert!(!f.hub.tracked_tabs.contains_key(&70));
     assert!(!f.hub.tracked_tabs.contains_key(&71));
     // 空出的名额可直接使用，不应再触发一轮逐出。
@@ -663,8 +663,8 @@ fn requests_targeting_non_bridge_windows_are_rejected() {
 #[test]
 fn new_tab_admission_evicts_five_oldest_tracked_tabs() {
     let mut f = Fixture::new();
-    // 登记 20 个自建 tab（窗口 9），last_used 随 tab_id 递增变旧：115..=119 最旧
-    let tabs: Vec<Value> = (100..120)
+    // 登记 10 个自建 tab（窗口 9），last_used 随 tab_id 递增变旧：105..=109 最旧
+    let tabs: Vec<Value> = (100..110)
         .map(|t| json!({"tab_id": t, "window_id": 9}))
         .collect();
     f.hub.event(HubMsg::Forward {
@@ -693,8 +693,8 @@ fn new_tab_admission_evicts_five_oldest_tracked_tabs() {
         close_msgs.push(close);
     }
     evicted.sort();
-    assert_eq!(evicted, vec![115, 116, 117, 118, 119]);
-    assert_eq!(f.hub.tracked_tabs.len(), 20);
+    assert_eq!(evicted, vec![105, 106, 107, 108, 109]);
+    assert_eq!(f.hub.tracked_tabs.len(), 10);
     assert_eq!(f.hub.pending_evict_tabs.len(), 5);
     for (msg, tab_id) in close_msgs.iter().zip(
         close_msgs
@@ -704,7 +704,7 @@ fn new_tab_admission_evicts_five_oldest_tracked_tabs() {
     ) {
         f.respond(msg, json!({"closed": true, "tab_id": tab_id}));
     }
-    assert_eq!(f.hub.tracked_tabs.len(), 15);
+    assert_eq!(f.hub.tracked_tabs.len(), 5);
     assert!(f.hub.pending_evict_tabs.is_empty());
     // 之后 new_tab 正常解析放行
     let resolve = recv(&mut f.browser);
@@ -907,8 +907,8 @@ fn eviction_close_keeps_record_on_transient_failure_and_retries_later() {
     assert!(f.hub.tracked_tabs.contains_key(&70));
     assert!(f.hub.pending_evict_tabs.is_empty());
 
-    // 补满 20 个 tab（70 最旧），下一次 new_tab 应重试逐出 70
-    let mut tabs: Vec<Value> = (100..119)
+    // 补满 10 个 tab（70 最旧），下一次 new_tab 应重试逐出 70
+    let mut tabs: Vec<Value> = (100..109)
         .map(|t| json!({"tab_id": t, "window_id": 7}))
         .collect();
     tabs.push(json!({"tab_id": 70, "window_id": 7}));
@@ -958,12 +958,12 @@ fn eviction_close_keeps_record_on_transient_failure_and_retries_later() {
 #[test]
 fn concurrent_new_tabs_account_for_inflight_creates_and_evict_dynamically() {
     let mut f = Fixture::new();
-    let tabs: Vec<Value> = (100..124)
+    let tabs: Vec<Value> = (100..114)
         .map(|t| json!({"tab_id": t, "window_id": 9}))
         .collect();
     f.hub
         .reconcile_inventory(&json!({"windows": [9], "tabs": tabs}));
-    // 对账 24 个 tab：超过 20 上限 4 个，至少逐出 TAB_EVICT_COUNT (5) 个
+    // 对账 14 个 tab：超过 10 上限 4 个，至少逐出 TAB_EVICT_COUNT (5) 个
     let mut first_batch = Vec::new();
     for _ in 0..5 {
         let close = recv(&mut f.browser);
@@ -975,10 +975,10 @@ fn concurrent_new_tabs_account_for_inflight_creates_and_evict_dynamically() {
         let tab_id = msg.params.as_ref().unwrap()["tab_id"].as_i64().unwrap();
         f.respond(msg, json!({"closed": true, "tab_id": tab_id}));
     }
-    assert_eq!(f.hub.tracked_tabs.len(), 19);
+    assert_eq!(f.hub.tracked_tabs.len(), 9);
 
-    // 连续并发发起两个 new_tab：第一个计入 in-flight (19+1=20 不逐出)，
-    // 第二个计入第一个 in-flight 后预计 21 > 20，应触发 5 个逐出
+    // 连续并发发起两个 new_tab：第一个计入 in-flight (9+1=10 不逐出)，
+    // 第二个计入第一个 in-flight 后预计 11 > 10，应触发 5 个逐出
     f.request(2, "nt1", "new_tab", json!({"window_id": 9}));
     let resolve1 = recv(&mut f.browser);
     assert_eq!(resolve1.method.as_deref(), Some("_resolve_target"));
@@ -1000,12 +1000,12 @@ fn concurrent_new_tabs_account_for_inflight_creates_and_evict_dynamically() {
 #[test]
 fn tab_created_and_tab_removed_sync_bridge_window_tabs_and_enforce_cap() {
     let mut f = Fixture::new();
-    let tabs: Vec<Value> = (100..120)
+    let tabs: Vec<Value> = (100..110)
         .map(|t| json!({"tab_id": t, "window_id": 9}))
         .collect();
     f.hub
         .reconcile_inventory(&json!({"windows": [9], "tabs": tabs}));
-    assert_eq!(f.hub.tracked_tabs.len(), 20);
+    assert_eq!(f.hub.tracked_tabs.len(), 10);
     assert!(f.browser.try_recv().is_err());
 
     // 非 bridge 窗口（99）的 _tab_created 被忽略
@@ -1021,7 +1021,7 @@ fn tab_created_and_tab_removed_sync_bridge_window_tabs_and_enforce_cap() {
     assert!(!f.hub.tracked_tabs.contains_key(&999));
     assert!(f.browser.try_recv().is_err());
 
-    // bridge 窗口（9）内新增第 21 个 tab：入账并立刻触发逐出
+    // bridge 窗口（9）内新增第 11 个 tab：入账并立刻触发逐出
     f.hub.event(HubMsg::Forward {
         conn_id: 1,
         msg: WireMessage {
@@ -1032,7 +1032,7 @@ fn tab_created_and_tab_removed_sync_bridge_window_tabs_and_enforce_cap() {
         },
     });
     assert!(f.hub.tracked_tabs.contains_key(&120));
-    assert_eq!(f.hub.tracked_tabs.len(), 21);
+    assert_eq!(f.hub.tracked_tabs.len(), 11);
     for _ in 0..5 {
         assert_eq!(recv(&mut f.browser).method.as_deref(), Some("close_tab"));
     }
@@ -1053,20 +1053,20 @@ fn tab_created_and_tab_removed_sync_bridge_window_tabs_and_enforce_cap() {
 #[test]
 fn reconcile_inventory_evicts_when_restored_tabs_exceed_cap() {
     let mut f = Fixture::new();
-    let tabs_20: Vec<Value> = (100..120)
+    let tabs_10: Vec<Value> = (100..110)
         .map(|t| json!({"tab_id": t, "window_id": 9}))
         .collect();
     f.hub
-        .reconcile_inventory(&json!({"windows": [9], "tabs": tabs_20}));
-    assert_eq!(f.hub.tracked_tabs.len(), 20);
+        .reconcile_inventory(&json!({"windows": [9], "tabs": tabs_10}));
+    assert_eq!(f.hub.tracked_tabs.len(), 10);
     assert!(f.browser.try_recv().is_err());
 
-    let tabs_23: Vec<Value> = (100..123)
+    let tabs_13: Vec<Value> = (100..113)
         .map(|t| json!({"tab_id": t, "window_id": 9}))
         .collect();
     f.hub
-        .reconcile_inventory(&json!({"windows": [9], "tabs": tabs_23}));
-    assert_eq!(f.hub.tracked_tabs.len(), 23);
+        .reconcile_inventory(&json!({"windows": [9], "tabs": tabs_13}));
+    assert_eq!(f.hub.tracked_tabs.len(), 13);
     for _ in 0..5 {
         assert_eq!(recv(&mut f.browser).method.as_deref(), Some("close_tab"));
     }

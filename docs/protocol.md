@@ -57,8 +57,8 @@ result：`{ window_id, running[], pending[] }`。`running` 是已经占用该窗
 server 为 bridge 自建的窗口和标签页维护资源队列（只统计经由 bridge 创建的资源，不含用户自己的窗口）：
 
 - **窗口队列**：容量 5，记录 `window_id` 与最近一次使用时间（任何指令解析命中该窗口即刷新）。来源包括 agent/CLI 专用窗口、`new_window`。
-- **标签页队列**：容量 20，记录 `tab_id`、所属 `window_id` 与最近一次使用时间。来源包括 `new_tab`、`new_window` 的首个标签页、默认窗口引导的初始标签页、`click --new-tab`、`click_at --new-tab` 以及 bridge 窗口内新建的标签页。
-- **逐出**：`new_tab` / `new_window` / `click --new-tab` / `click_at --new-tab`（以及默认窗口引导）放行前检查容量——有效占用计入在途创建请求，并剔除已在逐出中的条目。标签页预计超过 20 时逐出最旧的 `max(5, effective + incoming - 20)` 个标签页；窗口预计超过 5 时（新建窗口场景）逐出最旧的 `max(3, effective + incoming - 5)` 个窗口。逐出使用直发 `close_tab` / `close_window`，不占用任务调度额度，严格按最旧逐出（不做"在用保护"，正被任务使用的资源被逐出时该任务会收到失败）。server 在**收到扩展关闭成功或目标已不存在错误后**才移出资源记录；其他瞬态失败保留记录并打告警日志，待下次创建或对账重试。在途逐出超过 15 秒未回包时释放 pending 标记，同样保留记录供重试。
+- **标签页队列**：容量 10，记录 `tab_id`、所属 `window_id` 与最近一次使用时间。来源包括 `new_tab`、`new_window` 的首个标签页、默认窗口引导的初始标签页、`click --new-tab`、`click_at --new-tab` 以及 bridge 窗口内新建的标签页。
+- **逐出**：`new_tab` / `new_window` / `click --new-tab` / `click_at --new-tab`（以及默认窗口引导）放行前检查容量——有效占用计入在途创建请求，并剔除已在逐出中的条目。标签页预计超过 10 时逐出最旧的 `max(5, effective + incoming - 10)` 个标签页；窗口预计超过 5 时（新建窗口场景）逐出最旧的 `max(3, effective + incoming - 5)` 个窗口。逐出使用直发 `close_tab` / `close_window`，不占用任务调度额度，严格按最旧逐出（不做"在用保护"，正被任务使用的资源被逐出时该任务会收到失败）。server 在**收到扩展关闭成功或目标已不存在错误后**才移出资源记录；其他瞬态失败保留记录并打告警日志，待下次创建或对账重试。在途逐出超过 15 秒未回包时释放 pending 标记，同样保留记录供重试。
 - **`new_tab` 解析**：`new_tab` 的目标解析与执行校验只绑定 `window_id`，不绑定窗口内现存的 `tab_id`，避免与并发逐出旧标签页发生竞态。
 - **配方结束与重试**：无论采集成功、失败还是换页重试，配方都保留已打开的标签页。释放任务租约不影响资源登记。已登记的标签页和窗口仍受容量限制，也可由调用方显式关闭。
 - **级联与实时同步**：标签页被关闭后其所在窗口可能随之关闭（Chrome 行为）。扩展通过 `_window_removed` 通知 server，server 把该窗口连同其标签页记录一并移除；对 bridge 窗口内的标签页创建/移除，扩展实时发送内部通知 `_tab_created`（`{ tab_id, window_id }`）与 `_tab_removed`（`{ tab_id, window_id }`），server 据此同步账本，且 `_tab_created` 导致超出上限时立即补触发逐出。客户端不能调用这些内部方法。
