@@ -23,6 +23,14 @@ const WINDOW_EVICT_COUNT: usize = 3;
 /// 逐出指令等待扩展确认的超时时间；超时后释放 pending 标记但保留 tracked 记录，
 /// 下次创建/对账时可重试逐出，避免静默脱管。
 const EVICT_TIMEOUT: Duration = Duration::from_secs(15);
+/// 空闲回收：超过该时长未被任何指令命中的自建标签页由 tick 周期逐出。
+/// 容量逐出只在新建资源时触发，任务结束后残留的尾部标签页没有触发源、
+/// 会无限滞留；空闲扫描补上这个缺口。窗口内最后一个标签页被逐出后
+/// Chrome 连带关窗，经 _window_removed 级联回收窗口记录。
+const TAB_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+/// 空闲扫描的最小间隔：tick 每 20ms 一次，扫描按此节流，同时限制
+/// 逐出失败后的重试频率（避免逐 tick 重试刷日志）。
+const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 pub(super) enum HubMsg {
     Register {
@@ -109,6 +117,8 @@ struct Hub {
     pending_evict_tabs: HashMap<String, (i64, Instant)>,
     /// 在途逐出关闭窗口请求：wire_id -> (window_id, 发射时刻)。收到扩展确认或缺失错误后才移出 tracked_windows。
     pending_evict_windows: HashMap<String, (i64, Instant)>,
+    /// 上次空闲回收扫描时刻（tick 每 20ms 一次，扫描按 IDLE_SWEEP_INTERVAL 节流）。
+    idle_sweep_last: Instant,
     sequence: u64,
     epoch: u128,
     /// 进程启动时刻，用于给日志打相对时间戳（风暴持续时间一目了然）。
@@ -133,6 +143,10 @@ impl Hub {
             tracked_windows: HashMap::new(),
             pending_evict_tabs: HashMap::new(),
             pending_evict_windows: HashMap::new(),
+            // 回退一个周期：启动后首轮扫描立即可用（checked_sub 防止进程早起导致时钟下溢）
+            idle_sweep_last: Instant::now()
+                .checked_sub(IDLE_SWEEP_INTERVAL)
+                .unwrap_or_else(Instant::now),
             sequence: 0,
             epoch: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -1162,6 +1176,8 @@ impl Hub {
                 self.boot.elapsed().as_secs_f64()
             );
         }
+        // 空闲回收：补上"任务结束后尾部标签页无人回收"的缺口（容量逐出只在新建时触发）
+        self.evict_idle_tabs(now);
         self.schedule();
     }
     /// Read-only snapshot for the extension side panel. Does not admit work.
@@ -1499,6 +1515,72 @@ impl Hub {
             self.evict_windows_if_needed(1);
         }
         self.evict_tabs_if_needed(1);
+    }
+
+    /// 空闲回收扫描（tick 周期调用）：逐出超过 TAB_IDLE_TIMEOUT 未被任何指令
+    /// 命中的自建标签页，回收任务结束后残留的尾部资源。豁免：活跃任务占用的
+    /// 窗口整体（窗口锁语义，运行中任务可能在窗口内换页）、任务当前标签页、
+    /// 在途/解析中的指令引用的标签页，以及已在逐出中的条目。走 send_close_tab
+    /// 的确认机制，失败保留记录待下轮扫描重试。
+    fn evict_idle_tabs(&mut self, now: Instant) {
+        if self.extension.is_none() || self.sync_id.is_some() {
+            return;
+        }
+        if now.duration_since(self.idle_sweep_last) < IDLE_SWEEP_INTERVAL {
+            return;
+        }
+        self.idle_sweep_last = now;
+        let busy_windows: HashSet<i64> = self
+            .tasks
+            .values()
+            .flat_map(|t| t.windows.iter().copied())
+            .collect();
+        let mut busy_tabs: HashSet<i64> = self.tasks.values().filter_map(|t| t.tab).collect();
+        for r in self
+            .executing
+            .values()
+            .map(|(_, r)| r)
+            .chain(self.resolutions.values())
+        {
+            if let Some(tab_id) = r.msg.params.as_ref().and_then(|p| p["tab_id"].as_i64()) {
+                busy_tabs.insert(tab_id);
+            }
+        }
+        let evicting_tabs: HashSet<i64> = self
+            .pending_evict_tabs
+            .values()
+            .map(|(tab_id, _)| *tab_id)
+            .collect();
+        let evicting_windows: HashSet<i64> = self
+            .pending_evict_windows
+            .values()
+            .map(|(window_id, _)| *window_id)
+            .collect();
+        let victims: Vec<i64> = self
+            .tracked_tabs
+            .iter()
+            .filter(|(tab_id, (window_id, last_used))| {
+                now.duration_since(*last_used) >= TAB_IDLE_TIMEOUT
+                    && !busy_tabs.contains(tab_id)
+                    && !window_id.is_some_and(|w| busy_windows.contains(&w))
+                    && !evicting_tabs.contains(tab_id)
+                    && !window_id.is_some_and(|w| evicting_windows.contains(&w))
+            })
+            .map(|(tab_id, _)| *tab_id)
+            .collect();
+        if victims.is_empty() {
+            return;
+        }
+        eprintln!(
+            "[hub {:>8.1}s] evicting {} idle tab(s): {:?} (idle >= {}s)",
+            self.boot.elapsed().as_secs_f64(),
+            victims.len(),
+            victims,
+            TAB_IDLE_TIMEOUT.as_secs(),
+        );
+        for tab_id in victims {
+            self.send_close_tab(tab_id);
+        }
     }
 }
 

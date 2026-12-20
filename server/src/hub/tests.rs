@@ -1088,6 +1088,130 @@ fn eviction_timeout_releases_pending_slot_for_retry() {
 }
 
 #[test]
+fn idle_tick_evicts_stale_tabs_but_spares_fresh_and_busy_windows() {
+    let mut f = Fixture::new();
+    // 一次对账登记两个窗口：7 将被任务占用，8 自由
+    let tabs: Vec<Value> = [(701, 7), (801, 8), (802, 8), (803, 8)]
+        .iter()
+        .map(|(tab_id, window_id)| json!({"tab_id": tab_id, "window_id": window_id}))
+        .collect();
+    f.hub
+        .reconcile_inventory(&json!({"windows": [7, 8], "tabs": tabs}));
+
+    // 窗口 7 上起一个运行中任务（不回包，保持 started + inflight）
+    f.request(
+        2,
+        "run",
+        "run_script",
+        json!({"window_id": 7, "task_id": "lease"}),
+    );
+    let resolve = recv(&mut f.browser);
+    assert_eq!(resolve.method.as_deref(), Some("_resolve_target"));
+    let mut params = resolve.params.as_ref().unwrap()["params"].clone();
+    params["window_id"] = json!(7);
+    params["tab_id"] = json!(701);
+    f.respond(&resolve, json!({"window_ids":[7],"params":params}));
+    let cmd = recv(&mut f.browser);
+    assert_eq!(cmd.method.as_deref(), Some("run_script"));
+
+    // 701/801/802 全部置为空闲超时（701 故意过期，验证窗口锁保护而非新鲜度救它），803 保持新鲜
+    let stale = Instant::now() - TAB_IDLE_TIMEOUT - Duration::from_secs(1);
+    for tab_id in [701, 801, 802] {
+        f.hub.tracked_tabs.get_mut(&tab_id).unwrap().1 = stale;
+    }
+
+    f.hub.tick();
+    let mut close_msgs = Vec::new();
+    for _ in 0..2 {
+        let close = recv(&mut f.browser);
+        assert_eq!(close.method.as_deref(), Some("close_tab"));
+        close_msgs.push(close);
+    }
+    let mut evicted: Vec<_> = close_msgs
+        .iter()
+        .map(|m| m.params.as_ref().unwrap()["tab_id"].as_i64().unwrap())
+        .collect();
+    evicted.sort();
+    assert_eq!(evicted, vec![801, 802]);
+    assert!(f.browser.try_recv().is_err());
+    assert!(f.hub.tracked_tabs.contains_key(&701));
+    assert!(f.hub.tracked_tabs.contains_key(&803));
+
+    // 确认关闭后移出账本
+    for msg in &close_msgs {
+        let tab_id = msg.params.as_ref().unwrap()["tab_id"].as_i64().unwrap();
+        f.respond(msg, json!({"closed": true, "tab_id": tab_id}));
+    }
+    assert!(!f.hub.tracked_tabs.contains_key(&801));
+    assert!(!f.hub.tracked_tabs.contains_key(&802));
+
+    // 30s 节流：803 变过期后立刻 tick 不重扫
+    f.hub.tracked_tabs.get_mut(&803).unwrap().1 = stale;
+    f.hub.tick();
+    assert!(f.browser.try_recv().is_err());
+
+    // 到期后下一轮补逐
+    f.hub.idle_sweep_last = Instant::now() - IDLE_SWEEP_INTERVAL;
+    f.hub.tick();
+    let close = recv(&mut f.browser);
+    assert_eq!(close.method.as_deref(), Some("close_tab"));
+    assert_eq!(close.params.as_ref().unwrap()["tab_id"].as_i64(), Some(803));
+    f.respond(&close, json!({"closed": true, "tab_id": 803}));
+    assert!(!f.hub.tracked_tabs.contains_key(&803));
+    assert!(f.hub.tracked_tabs.contains_key(&701));
+}
+
+#[test]
+fn idle_sweep_is_throttled_and_skipped_while_syncing() {
+    let mut f = Fixture::new();
+    let tabs: Vec<Value> = (901..903)
+        .map(|t| json!({"tab_id": t, "window_id": 9}))
+        .collect();
+    f.hub
+        .reconcile_inventory(&json!({"windows": [9], "tabs": tabs}));
+    let stale = Instant::now() - TAB_IDLE_TIMEOUT - Duration::from_secs(1);
+    f.hub.tracked_tabs.get_mut(&901).unwrap().1 = stale;
+    f.hub.tracked_tabs.get_mut(&902).unwrap().1 = stale;
+
+    // 首轮扫描：立即逐出两个过期 tab
+    f.hub.tick();
+    for _ in 0..2 {
+        let close = recv(&mut f.browser);
+        assert_eq!(close.method.as_deref(), Some("close_tab"));
+        let tab_id = close.params.as_ref().unwrap()["tab_id"].as_i64().unwrap();
+        f.respond(&close, json!({"closed": true, "tab_id": tab_id}));
+    }
+    assert!(f.browser.try_recv().is_err());
+
+    // 新增一个过期 tab：30s 节流内不重扫
+    f.hub.event(HubMsg::Forward {
+        conn_id: 1,
+        msg: WireMessage {
+            id: None,
+            method: Some("_tab_created".into()),
+            params: Some(json!({"tab_id": 903, "window_id": 9})),
+            ..WireMessage::default()
+        },
+    });
+    f.hub.tracked_tabs.get_mut(&903).unwrap().1 = stale;
+    f.hub.tick();
+    assert!(f.browser.try_recv().is_err());
+
+    // 到期但重连同步进行中：跳过扫描
+    f.hub.idle_sweep_last = Instant::now() - IDLE_SWEEP_INTERVAL;
+    f.hub.sync_id = Some("sync".into());
+    f.hub.tick();
+    assert!(f.browser.try_recv().is_err());
+
+    // sync 结束后恢复扫描
+    f.hub.sync_id = None;
+    f.hub.tick();
+    let close = recv(&mut f.browser);
+    assert_eq!(close.method.as_deref(), Some("close_tab"));
+    assert_eq!(close.params.as_ref().unwrap()["tab_id"].as_i64(), Some(903));
+}
+
+#[test]
 fn inventory_reconcile_replaces_stale_records_instead_of_accumulating() {
     let mut f = Fixture::new();
     f.track(7);
