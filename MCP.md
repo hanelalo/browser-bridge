@@ -188,6 +188,70 @@ Reddit 搜索。直接导航到 Reddit 的 `/search/?q=` 结果页，不依赖�
 
 返回：`{ "tab_id": int, "results": [ { "title", "description", "published", "published_at", "votes", "comments", "url", "target" } ] }`。`published` 为相对时间文本（如 `1mo ago`），`published_at` 为 ISO 时间戳；`votes` / `comments` 为整数（upvote / 评论数，取页面里的原始数值而非格式化文本）。结果页有两种渲染形态（带正文预览 / 仅标题），配方同时收取；无预览时 `description` 为 `null`。
 
+#### xsearch
+
+X(Twitter) 搜索推文。导航到 `x.com/search` 结果页，页面时间线是**虚拟滚动**（滚过的推文会从 DOM 移除），脚本边滚边收集、按 status id 去重，**耗时与 limit 成正比**。复用当前标签页、不新建标签页。**前提：浏览器内已登录 X**（与用户共用 profile），未登录报"登录墙"错误。
+
+| 参数 | 类型 | 必填 | 默认 | 说明 |
+|------|------|------|------|------|
+| `query` | string | ✔ | — | 搜索关键词 |
+| `filter` | string | — | `top` | 结果页 tab：`top` / `latest`（URL 参数 `f=live`）；传错直接报错并列出合法值 |
+| `limit` | int | — | `20` | 最多返回条数（1–100；条数越多耗时越长） |
+| `tab_id` | int | — | 当前激活页 | 目标标签页 |
+
+返回：`{ "tab_id": int, "results": [ { "status_id", "url", "author": { "name", "handle", "avatar" }, "time_text", "text", "reply_count", "reply_count_text", "repost_count", "repost_count_text", "like_count", "like_count_text", "bookmark_count", "bookmark_count_text", "media_urls", "promoted", "truncated" } ], "complete": bool, "rounds": int }`。各 `*_count` 为解析后的整数（`1.2K`/`92M` 会换算），`*_text` 为页面原始文本；`promoted` 标记广告帖；`truncated` 表示该推文在搜索页被折叠（正文不全，全文用 `xtweetinfo`）。
+
+示例：
+
+```json
+{ "query": "browser extension", "filter": "latest", "limit": 10 }
+```
+
+注意：
+
+- **不提供 `target` 字段**（与 `redditsearch` 不同）：虚拟滚动下 article 序号滚两步就失效，后续操作用每条结果的 `url` 链式跳转。
+- `complete` 表示是否有明确结束原因（拿满 `limit` 或确认到底）；超时中断为 `false`，已收到的部分照常返回。
+- X 正在灰度的新版界面移除了全部 `data-testid`（配方退回结构锚点），搜索页无 `<time>` 元素，`time_text` 是相对时间文本；绝对时间用 `xtweetinfo`。
+- 兼容两代 UI：老版 `data-testid` 选择器优先，新版退回结构锚点（头像 `img alt`、`/status/` 链接、互动按钮 `aria-label`）。
+
+#### xuserinfo
+
+X(Twitter) 用户资料：name / handle / bio / website / joined / 关注数 / 粉丝数 / 推文数 / 头像 / banner。导航到 `x.com/<handle>` 主页并提取头部，`posts_limit > 0` 时继续滚动收集最近推文。复用当前标签页。
+
+| 参数 | 类型 | 必填 | 默认 | 说明 |
+|------|------|------|------|------|
+| `handle` | string | ✔ | — | 用户 handle（`nasa` 或 `@nasa`；非法 handle 报错） |
+| `posts_limit` | int | — | `0` | 附带最近推文条数（0 = 只取资料；最大 50） |
+| `tab_id` | int | — | 当前激活页 | 目标标签页 |
+
+返回：`{ "tab_id": int, "user": { "handle", "name", "bio", "website", "joined_text", "following_count", "following_count_text", "followers_count", "followers_count_text", "posts_count", "posts_count_text", "avatar", "banner" }, "header_raw": str, "posts"?: [...] }`。`header_raw` 为主页头部原文（locale 无关兜底，location 等没有稳定锚点的字段直接读原文）；`posts` 仅在 `posts_limit > 0` 时出现，结构同 `xsearch` 的 `results`。
+
+示例：
+
+```json
+{ "handle": "@nasa", "posts_limit": 5 }
+```
+
+注意：账号不存在 / 登录墙 / 资料区未加载分别返回明确的中文错误；计数锚点（`verified_followers` / `following` 链接）两代 UI 都在。
+
+#### xtweetinfo
+
+X(Twitter) 单条推文详情。导航到详情页并按"首个 status 链接 == 当前路径"定位主推文（主推文在 DOM 中序号不定），时间戳链接文本即绝对时间。`replies_limit > 0` 时继续滚动收集回复（回复区同样虚拟滚动）。复用当前标签页。
+
+| 参数 | 类型 | 必填 | 默认 | 说明 |
+|------|------|------|------|------|
+| `url` | string | ✔ | — | 推文 URL 或路径（`https://x.com/<handle>/status/<id>`；`twitter.com` 域名与 `/photo/1` 等尾缀均可，查询串/`#fragment` 自动剥掉，解析不了报错） |
+| `replies_limit` | int | — | `0` | 附带回复条数（0 = 只取主推文；最大 50） |
+| `tab_id` | int | — | 当前激活页 | 目标标签页 |
+
+返回：`{ "tab_id": int, "tweet": { "status_id", "url", "author": {...}, "time_text", "text", "reply_count", ..., "media_urls", "quoted": { "url", "handle", "text" }, "truncated" }, "complete": bool, "replies"?: [...] }`。详情页 `time_text` 为**绝对时间**（如 `9:27 AM · Dec 21, 2026`）；`quoted` 仅在有引用推文时出现；`replies` 仅在 `replies_limit > 0` 时出现，结构同 `xsearch` 的 `results`。
+
+示例：
+
+```json
+{ "url": "https://x.com/NASA/status/1234567890", "replies_limit": 10 }
+```
+
 #### youtubesearch
 
 YouTube 搜索，支持上传日期与优先顺序筛选。直接解析搜索结果页 HTML 内嵌的 `ytInitialData`（首屏约 20 条），不足 `max` 条时用页面里的 InnerTube API key/context 通过 continuation 续取（与 yt-dlp 同源）。**不依赖页面渲染与窗口可见性**：标签页在后台或被全屏应用遮挡时也照常拿满，不弹窗、不抢焦点、不用手动切过去。`duration` 取自接口的 `lengthText`，不会缺失。

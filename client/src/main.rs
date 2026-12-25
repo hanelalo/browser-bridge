@@ -13,6 +13,9 @@ use bridge_core::recipes::oldgoogletrends::oldgoogletrends;
 use bridge_core::recipes::oldgoogletrends::oldgoogletrends_compare;
 use bridge_core::recipes::querydomains::querydomains;
 use bridge_core::recipes::redditsearch::redditsearch;
+use bridge_core::recipes::xsearch::xsearch;
+use bridge_core::recipes::xtweetinfo::xtweetinfo;
+use bridge_core::recipes::xuserinfo::xuserinfo;
 use bridge_core::recipes::youtubeinfo::youtubeinfo;
 use bridge_core::recipes::youtuberinfo::youtuberinfo;
 use bridge_core::recipes::youtubesearch::youtubesearch;
@@ -108,6 +111,42 @@ enum Cmd {
     Redditsearch {
         /// 搜索关键词
         query: String,
+        /// 指定标签页 id（默认当前激活标签页）
+        #[arg(long)]
+        tab: Option<i32>,
+    },
+    /// 搜索 X(Twitter) 推文（author / time_text / text / 互动数 / media_urls / url；页面为虚拟滚动，无 target，用 url 链式操作）
+    Xsearch {
+        /// 搜索关键词
+        query: String,
+        /// 结果页 tab（默认 top；latest = 最新）
+        #[arg(long, default_value = "top")]
+        filter: String,
+        /// 最多返回的推文条数（默认 20，最大 100；条数越多耗时越长）
+        #[arg(long, default_value_t = 20)]
+        max: usize,
+        /// 指定标签页 id（默认当前激活标签页）
+        #[arg(long)]
+        tab: Option<i32>,
+    },
+    /// 获取 X(Twitter) 用户资料（name / bio / 粉丝数 / 关注数 / 推文数 / 头像 / joined）
+    Xuserinfo {
+        /// 用户 handle（如 nasa 或 @nasa）
+        handle: String,
+        /// 附带最近推文条数（默认 0 = 只取资料）
+        #[arg(long, default_value_t = 0)]
+        posts: usize,
+        /// 指定标签页 id（默认当前激活标签页）
+        #[arg(long)]
+        tab: Option<i32>,
+    },
+    /// 获取 X(Twitter) 单条推文详情（绝对时间 / 正文 / 互动数 / 媒体 / 引用推文）
+    Xtweetinfo {
+        /// 推文 URL 或路径（https://x.com/<handle>/status/<id>）
+        url: String,
+        /// 附带回复条数（默认 0 = 只取主推文）
+        #[arg(long, default_value_t = 0)]
+        replies: usize,
         /// 指定标签页 id（默认当前激活标签页）
         #[arg(long)]
         tab: Option<i32>,
@@ -491,6 +530,50 @@ async fn main() {
         Cmd::Redditsearch { query, tab } => {
             let mut bridge = bridge.start_task(cli.window);
             let result = redditsearch(&mut bridge, &query, tab).await;
+            let cleanup = bridge.finish_task().await;
+            match result.and_then(|out| cleanup.map(|_| out)) {
+                Ok(out) => println!("{}", serde_json::to_string_pretty(&out).unwrap()),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        Cmd::Xsearch {
+            query,
+            filter,
+            max,
+            tab,
+        } => {
+            let mut bridge = bridge.start_task(cli.window);
+            let result = xsearch(&mut bridge, &query, &filter, max, tab).await;
+            let cleanup = bridge.finish_task().await;
+            match result.and_then(|out| cleanup.map(|_| out)) {
+                Ok(out) => println!("{}", serde_json::to_string_pretty(&out).unwrap()),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        Cmd::Xuserinfo { handle, posts, tab } => {
+            let mut bridge = bridge.start_task(cli.window);
+            let result = xuserinfo(&mut bridge, &handle, posts, tab).await;
+            let cleanup = bridge.finish_task().await;
+            match result.and_then(|out| cleanup.map(|_| out)) {
+                Ok(out) => println!("{}", serde_json::to_string_pretty(&out).unwrap()),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        Cmd::Xtweetinfo { url, replies, tab } => {
+            let mut bridge = bridge.start_task(cli.window);
+            let result = xtweetinfo(&mut bridge, &url, replies, tab).await;
             let cleanup = bridge.finish_task().await;
             match result.and_then(|out| cleanup.map(|_| out)) {
                 Ok(out) => println!("{}", serde_json::to_string_pretty(&out).unwrap()),

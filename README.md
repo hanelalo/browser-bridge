@@ -63,6 +63,9 @@ cargo run -- scrape 'div.card' --fields 'name:.name,price:.price,img:img@src'
 cargo run -- querydomains 'browserbridge'
 cargo run -- googlesearch 'Haze Seas'
 cargo run -- redditsearch 'rust programming'
+cargo run -- xsearch 'browser extension' --filter latest --max 10
+cargo run -- xuserinfo '@nasa' --posts 5
+cargo run -- xtweetinfo 'https://x.com/NASA/status/1234567890' --replies 10
 cargo run -- youtubesearch 'rust programming' --time week --sort popularity --max 10
 cargo run -- youtubeinfo 'https://www.youtube.com/watch?v=rQ_J9WH6CGk'
 cargo run -- youtuberinfo 'https://www.youtube.com/@xiaojunpodcast/videos'
@@ -104,6 +107,9 @@ cargo run -- screenshot --out shot.png
 | `screenshot [--tab <id>] [--format png\|jpeg] [--quality <0-100>] [--out <file>] [--foreground]` | 截取页面可见区域截图，返回 base64 data URL；`--out` 直接保存为文件 |
 | `googlesearch '<关键词>'` | Google 搜索，输出 `{ tab_id, results }` |
 | `redditsearch '<关键词>'` | Reddit 搜索，输出 `{ tab_id, results }` |
+| `xsearch '<关键词>' [--filter top\|latest] [--max]` | X(Twitter) 搜索推文，输出 `{ tab_id, results, complete }`（author/time_text/text/互动数/media_urls/url；页面为虚拟滚动，条数越多耗时越长） |
+| `xuserinfo '<handle>' [--posts <n>]` | X(Twitter) 用户资料：name/bio/粉丝数/关注数/推文数/头像，`--posts` 附带最近推文 |
+| `xtweetinfo '<推文URL>' [--replies <n>]` | X(Twitter) 单条推文详情：绝对时间/正文/互动数/媒体/引用推文，`--replies` 附带回复 |
 | `youtubesearch '<关键词>' [--time] [--sort] [--max]` | YouTube 搜索，支持上传日期 / 优先顺序筛选，最多返回 `--max` 条（默认 5），输出 `{ tab_id, results }` |
 | `youtubeinfo '<视频URL或ID>'` | 获取指定 YouTube 视频详情：字幕全文、URL、作者、时长、点赞/评论/订阅数，输出 `{ tab_id, video }` |
 | `youtuberinfo '<频道URL或handle>' [--max]` | 获取指定 YouTube 频道（youtuber）的视频列表：频道名、订阅数、视频名称/URL/观看数/时长/发布时间，最多返回 `--max` 条（默认 10），输出 `{ tab_id, channel, videos }` |
@@ -221,6 +227,53 @@ cargo run -- redditsearch 'rust programming'
 ```
 
 结果页有两种渲染形态：`search-post-with-content-preview`（带正文预览）与 `search-sdui-post`（只有标题），配方同时收取；描述取自帖子正文预览，`search-sdui-post` 形态没有预览时为 `null`。Reddit 首页的搜索框藏在两层 shadow DOM 里，通用定位指令够不到，但配方直接导航到 `/search/?q=`，不依赖首页交互。
+
+### xsearch
+
+X(Twitter) 搜索专用快捷指令，返回 `{ tab_id, results[], complete, rounds }`，`results` 每项含 `author`（`name` / `handle` / `avatar`）/ `time_text` / `text` / `reply_count` / `repost_count` / `like_count` / `bookmark_count`（各附 `*_text` 原始文本）/ `media_urls[]` / `promoted` / `url`：
+
+```sh
+cargo run -- xsearch 'browser extension'
+cargo run -- xsearch 'browser extension' --filter latest  # 最新（f=live），默认 top
+cargo run -- xsearch 'browser extension' --filter latest --max 40
+```
+
+- **前提：浏览器内已登录 X**（配方走真实 Chrome，与用户共用 profile）。未登录会报"登录墙"错误
+- `--filter` 支持 `top`（默认）/ `latest`（URL 参数 `f=live`），传错直接报错并列出合法值
+- `--max` 默认 20、最大 100；时间线是**虚拟滚动**（滚过的推文会从 DOM 移除），脚本边滚边收集、按 status id 去重，条数越多耗时越长（20 条约数秒，100 条给 45s 预算）
+- 与 redditsearch 不同，**不提供 `target` 字段**：虚拟滚动下 article 序号滚两步就失效，后续操作请用每条结果的 `url` 链式跳转
+- `complete` 表示是否有明确结束原因（拿满 `--max` 或确认到底）；超时中断为 `false`，已收到的部分照常返回
+- 兼容两代 UI：老版 `data-testid` 选择器优先，X 正在灰度的新版界面（testid 已全部移除）退回结构锚点（头像 `img alt`、`/status/` 链接、`whitespace-pre-wrap` 文本容器、互动按钮 `aria-label`）
+- 新版界面搜索页没有 `<time>` 元素，`time_text` 是页面显示的相对时间文本（如 `15m`）；单条推文的绝对时间用 `xtweetinfo`
+- 复用当前标签页、不新建标签页；`promoted: true` 标记广告帖
+
+### xuserinfo
+
+X(Twitter) 用户资料，返回 `{ tab_id, user, header_raw }`，`user` 含 `name` / `handle` / `bio` / `website` / `joined_text` / `following_count` / `followers_count` / `posts_count`（计数为解析后的整数并附 `*_text` 原始文本，如 `92M` → `92000000`）/ `avatar` / `banner`：
+
+```sh
+cargo run -- xuserinfo '@nasa'
+cargo run -- xuserinfo 'nasa' --posts 5   # 附带最近 5 条推文
+```
+
+- `--posts`：附带最近推文条数（默认 0 = 只取资料；最大 50），结构同 `xsearch` 的 `results`
+- `header_raw` 是主页头部原文（tablist 之前的部分），locale 无关兜底：location 等没有稳定锚点的字段可直接从原文里读
+- 计数锚点是 `/<handle>/verified_followers`、`/<handle>/following` 与 `N posts` 文本，两代 UI 都在；账号不存在 / 登录墙 / 资料区未加载分别报明确错误
+
+### xtweetinfo
+
+X(Twitter) 单条推文详情，返回 `{ tab_id, tweet, complete }`，`tweet` 含 `author` / `time_text`（**绝对时间**，如 `9:27 AM · Dec 21, 2026`）/ `text` / 互动计数（含 `bookmark_count`）/ `media_urls[]` / `quoted`（引用推文的 `url` / `handle` / `text`，无引用时缺失）/ `url`：
+
+```sh
+cargo run -- xtweetinfo 'https://x.com/NASA/status/1234567890'
+cargo run -- xtweetinfo 'https://x.com/NASA/status/1234567890/photo/1' --replies 10
+```
+
+- 输入支持完整 URL（`x.com` / `twitter.com`）、裸路径 `/handle/status/<id>`，查询串、`#fragment`、`/photo/1` 等尾缀自动剥掉，解析不了直接报错
+- `--replies`：附带回复条数（默认 0 = 只取主推文；最大 50），结构同 `results`；回复区同样虚拟滚动、边滚边收
+- 主推文在详情页 DOM 中序号不定（可能在若干回复之后），脚本按"首个 status 链接 == 当前路径"定位
+
+配方验证：`cargo test --workspace` 和 `node --test bridge-core/tests/x_collect.test.mjs`。
 
 ### youtubesearch
 
@@ -351,6 +404,11 @@ bridge-core/              # 共享库（CLI 与 MCP 复用）
 └── recipes/              # 站点配方
     ├── googlesearch.rs   # Google 搜索（选择器 + 编排）
     ├── redditsearch.rs   # Reddit 搜索（选择器 + 编排）
+    ├── x_collect.js      # X(Twitter) 时间线采集脚本（四模式共用：边滚边收集，双 UI 兼容）
+    ├── x_collect.rs      # x_collect.js 加载器（占位符注入 + 超时/错误约定）
+    ├── xsearch.rs        # X 搜索推文（navigate + x_collect 滚动收集）
+    ├── xuserinfo.rs      # X 用户资料（头部内联脚本 + 可选最近推文）
+    ├── xtweetinfo.rs     # X 推文详情（路径规范化 + 主推文定位 + 可选回复）
     ├── youtubesearch.rs  # YouTube 搜索（解析 ytInitialData + InnerTube 翻页 + sp 筛选）
     ├── youtubeinfo.rs    # YouTube 视频详情（字幕全文 + 点赞/评论/订阅数，InnerTube 接口）
     ├── youtuberinfo.rs   # YouTube 频道视频列表（频道名/订阅数/视频列表，InnerTube 翻页）
@@ -381,7 +439,7 @@ bridge-mcp/               # MCP server（stdio，每个指令一个 tool）
 - 每个 agent（`mcp-` 身份）默认拥有一个**专用浏览器窗口**：标签页默认开在那里，不占你正在看的窗口、不抢焦点；工具也可传 `window_id` 在多个窗口间调度。
 - server 全局最多同时执行 3 个任务，同一个窗口同时只执行 1 个任务；站点配方会持有窗口任务租约直到流程结束。
 - MCP 结束或断线不会退出共享 Chrome；可按需显式关闭窗口，容量不足时由 server 淘汰。
-- 工具列表：`list_tabs` / `close_tab` / `close_auto_tabs` / `close_agent_window` / `new_tab` / `activate_tab` / `navigate` / `click` / `click_at` / `press_key` / `scroll` / `set_value` / `upload_file` / `check` / `select_option` / `clear` / `get_value` / `scrape` / `run_script` / `get_page_content` / `get_page_markdown` / `get_a11y_tree` / `screenshot` / `googlesearch` / `redditsearch` / `youtubesearch` / `youtubeinfo` / `youtuberinfo` / `googletrends` / `oldgoogletrends` / `googletrends_compare` / `oldgoogletrends_compare`。
+- 工具列表：`list_tabs` / `close_tab` / `close_auto_tabs` / `close_agent_window` / `new_tab` / `activate_tab` / `navigate` / `click` / `click_at` / `press_key` / `scroll` / `set_value` / `upload_file` / `check` / `select_option` / `clear` / `get_value` / `scrape` / `run_script` / `get_page_content` / `get_page_markdown` / `get_a11y_tree` / `screenshot` / `googlesearch` / `redditsearch` / `xsearch` / `xuserinfo` / `xtweetinfo` / `youtubesearch` / `youtubeinfo` / `youtuberinfo` / `googletrends` / `oldgoogletrends` / `googletrends_compare` / `oldgoogletrends_compare`。
 
 ### MCP over HTTP（可选）
 

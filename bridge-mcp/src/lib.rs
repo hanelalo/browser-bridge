@@ -16,6 +16,9 @@ use bridge_core::recipes::oldgoogletrends::oldgoogletrends;
 use bridge_core::recipes::oldgoogletrends::oldgoogletrends_compare;
 use bridge_core::recipes::querydomains::querydomains;
 use bridge_core::recipes::redditsearch::redditsearch;
+use bridge_core::recipes::xsearch::xsearch;
+use bridge_core::recipes::xtweetinfo::xtweetinfo;
+use bridge_core::recipes::xuserinfo::xuserinfo;
 use bridge_core::recipes::youtubeinfo::youtubeinfo;
 use bridge_core::recipes::youtuberinfo::youtuberinfo;
 use bridge_core::recipes::youtubesearch::youtubesearch;
@@ -357,6 +360,59 @@ struct GooglesearchParams {
 #[derive(Serialize, Deserialize, JsonSchema)]
 struct RedditsearchParams {
     query: String,
+    #[serde(default)]
+    tab_id: Option<i32>,
+    #[serde(default)]
+    window_id: Option<i32>,
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    agent_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct XsearchParams {
+    query: String,
+    /// 结果页 tab（默认 top；可选 latest / live = 最新）
+    #[serde(default)]
+    filter: Option<String>,
+    /// 最多返回的推文条数（默认 20，最大 100；页面为虚拟滚动，条数越多耗时越长）
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    tab_id: Option<i32>,
+    #[serde(default)]
+    window_id: Option<i32>,
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    agent_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct XuserinfoParams {
+    /// 用户 handle（如 nasa 或 @nasa）
+    handle: String,
+    /// 附带最近推文条数（默认 0 = 只取资料；最大 50）
+    #[serde(default)]
+    posts_limit: Option<usize>,
+    #[serde(default)]
+    tab_id: Option<i32>,
+    #[serde(default)]
+    window_id: Option<i32>,
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    agent_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct XtweetinfoParams {
+    /// 推文 URL 或路径（https://x.com/<handle>/status/<id>，twitter.com 域名与 /photo/ 等尾缀均可）
+    url: String,
+    /// 附带回复条数（默认 0 = 只取主推文；最大 50）
+    #[serde(default)]
+    replies_limit: Option<usize>,
     #[serde(default)]
     tab_id: Option<i32>,
     #[serde(default)]
@@ -1426,6 +1482,85 @@ impl BridgeMcp {
             bridge
         };
         let out = redditsearch(&mut bridge, &p.query, p.tab_id).await;
+        finish_recipe(&bridge, out, owns_task).await
+    }
+
+    #[tool(
+        name = "xsearch",
+        description = "X(Twitter) 搜索推文，返回 { tab_id, results[], complete, rounds }，results 每项含 author(name/handle/avatar)/time_text/text/reply_count/repost_count/like_count/bookmark_count（各附 *_text 原始文本）/media_urls/promoted/url。页面为虚拟滚动，滚过的推文会离开 DOM，因此不提供 target 字段，后续用 url 链式操作；耗时与 limit 成正比。需浏览器已登录 X"
+    )]
+    pub async fn xsearch_tool(
+        &self,
+        params: Parameters<XsearchParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let bridge = self.bridge.with_context(
+            params.0.window_id,
+            params.0.task_id.clone(),
+            params.0.agent_id.clone(),
+        );
+        let p = params.0;
+        let owns_task = !bridge.has_task();
+        let mut bridge = if owns_task {
+            bridge.start_task(p.window_id)
+        } else {
+            bridge
+        };
+        let out = xsearch(
+            &mut bridge,
+            &p.query,
+            p.filter.as_deref().unwrap_or("top"),
+            p.limit.unwrap_or(20),
+            p.tab_id,
+        )
+        .await;
+        finish_recipe(&bridge, out, owns_task).await
+    }
+
+    #[tool(
+        name = "xuserinfo",
+        description = "X(Twitter) 用户资料，返回 { tab_id, user, header_raw }（user 含 name/handle/bio/website/joined_text/following_count/followers_count/posts_count/avatar/banner，各计数附 *_text；header_raw 为主页头部原文，locale 无关兜底）；posts_limit > 0 时附带 posts[]（结构同 xsearch 的 results）。需浏览器已登录 X"
+    )]
+    pub async fn xuserinfo_tool(
+        &self,
+        params: Parameters<XuserinfoParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let bridge = self.bridge.with_context(
+            params.0.window_id,
+            params.0.task_id.clone(),
+            params.0.agent_id.clone(),
+        );
+        let p = params.0;
+        let owns_task = !bridge.has_task();
+        let mut bridge = if owns_task {
+            bridge.start_task(p.window_id)
+        } else {
+            bridge
+        };
+        let out = xuserinfo(&mut bridge, &p.handle, p.posts_limit.unwrap_or(0), p.tab_id).await;
+        finish_recipe(&bridge, out, owns_task).await
+    }
+
+    #[tool(
+        name = "xtweetinfo",
+        description = "X(Twitter) 单条推文详情，返回 { tab_id, tweet, complete }（tweet 含 author/time_text（绝对时间）/text/reply_count/repost_count/like_count/bookmark_count（各附 *_text）/media_urls/quoted/url）；replies_limit > 0 时附带 replies[]（结构同 results，不含回复串详情）。需浏览器已登录 X"
+    )]
+    pub async fn xtweetinfo_tool(
+        &self,
+        params: Parameters<XtweetinfoParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let bridge = self.bridge.with_context(
+            params.0.window_id,
+            params.0.task_id.clone(),
+            params.0.agent_id.clone(),
+        );
+        let p = params.0;
+        let owns_task = !bridge.has_task();
+        let mut bridge = if owns_task {
+            bridge.start_task(p.window_id)
+        } else {
+            bridge
+        };
+        let out = xtweetinfo(&mut bridge, &p.url, p.replies_limit.unwrap_or(0), p.tab_id).await;
         finish_recipe(&bridge, out, owns_task).await
     }
 
